@@ -1,0 +1,83 @@
+#!/usr/bin/env ruby
+# Benchmark complete prefill schedules, not synthetic matrices. Keep the GPU idle.
+require 'optparse'
+require 'tempfile'
+require_relative '../lib/citron/qwen4_verifier'
+
+$stdout.sync = true
+ENV['CITRON_PROFILE_PROMPT'] = 'full'
+output = Citron::VulkanTuning::DEFAULT_PATH
+gpu = nil
+batches = 8
+parser = OptionParser.new do |o|
+  o.banner = "Usage: #{$0} [options] MODEL.gguf PROMPT.txt"
+  o.on('--gpu INDEX', Integer) { |v| gpu = v }
+  o.on('--output FILE') { |v| output = v }
+  o.on('--batches N', Integer, '256-token batches, first is warmup (4..16, default 8)') { |v| batches = v }
+end
+parser.parse!
+abort parser.to_s unless ARGV.size == 2 && batches.between?(4,16)
+path, prompt = ARGV
+model = Citron::GGUF.new(path)
+signature = Citron::VulkanTuning.signature(model,gpu)
+abort 'Expected a Radeon 890M and Qwen4 checkpoint' unless signature['gpu'].include?('Radeon 890M') && model.metadata['general.architecture']=='qwen4exp'
+vocab = Citron::Vocab.open(path)
+begin
+  ids = Citron::Vocab.tokens(vocab, File.binread(prompt))
+ensure
+  Citron::Vocab.close(vocab)
+end
+n = batches * 256
+abort "Need at least #{n+4} prompt tokens; got #{ids.size}" if ids.size < n+4
+puts "#{signature['gpu']}, #{n} tokens, #{batches-1} measured batches"
+
+def measure(model,gpu,ids,n,choices)
+  samples = Hash.new { |h,k| h[k] = [] }
+  digest = Digest::SHA256.new
+  Citron::Qwen4Verifier.open(model,8192,gpu_index:gpu,batch:256,prompt_tokens:n,tuning:choices) do |v|
+    v.prefill(ids.first(n)) do |pos,width|
+      next if pos.zero?
+      sums = Hash.new(0.0)
+      v.accumulate_prefill_times(sums)
+      sums.each { |key,ms| samples[key] << ms if key.start_with?('expert:','dense:') }
+    end
+    ids.slice(n,4).each do |id|
+      v.step(id)
+      digest.update(v.audit_logits)
+    end
+  end
+  abort 'Missing Vulkan timestamps' if samples.empty? || samples.values.any? { |s| s.size != n/256-1 || s.any? { |x| !x.finite? || x <= 0 } }
+  [samples.transform_values { |s| s.sort[s.size/2] }, digest.hexdigest]
+end
+
+times = {}
+reference = nil
+Citron::VulkanTuning::VARIANTS.values.flatten.uniq.each do |variant|
+  puts "Measuring #{variant}..."
+  ms, digest = measure(model,gpu,ids,n,Hash.new(variant))
+  reference ||= digest
+  if digest != reference
+    warn "Skipping #{variant}: logits differ from default"
+    next
+  end
+  times[variant] = ms.select { |key,_| Citron::VulkanTuning::VARIANTS.fetch(key.split(':').first).include?(variant) }
+  times[variant].each { |key,value| puts format('  %-32s %.3f ms',key,value) }
+end
+choices = Citron::VulkanTuning.select(times)
+if choices.values.any? { |v| v != 'default' }
+  puts 'Checking combined schedule...'
+  combined, digest = measure(model,gpu,ids,n,choices)
+  abort 'Combined logits differ; not writing table' unless digest == reference
+  baseline = times.fetch('default')
+  abort 'Incomplete combined profile' unless combined.keys.sort == baseline.keys.sort
+  puts format('Selected kernels: %.3f -> %.3f ms/batch',baseline.values.sum,combined.values.sum)
+  abort 'No combined improvement; not writing table' unless combined.values.sum < baseline.values.sum
+  times['combined'] = combined
+end
+table = {'signature'=>signature, 'choices'=>choices, 'median_ms'=>times, 'logits_sha256'=>reference}
+Tempfile.create(['vulkan-tuning','.json'], File.dirname(output)) do |file|
+  file.puts JSON.pretty_generate(table)
+  file.close
+  File.rename(file.path,output)
+end
+puts "Saved #{output}: #{choices}"

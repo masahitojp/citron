@@ -44,9 +44,13 @@ Citron::Qwen4Verifier.open(model,capacity,looped:adapter,batch:batch,split_ffn:t
   offset = 0
   cases.each do |width,keep|
     rows = []
-    keep.times { |i| rows << v.step(suffix[offset+i]) }
+    first_digest = nil
+    keep.times do |i|
+      rows << v.step(suffix[offset+i])
+      first_digest = Digest::SHA256.digest(v.audit_logits) if i.zero?
+    end
     next_row = v.step(suffix[offset+keep])
-    reference << [rows,next_row,Digest::SHA256.digest(v.audit_logits)]
+    reference << [rows,first_digest,next_row,Digest::SHA256.digest(v.audit_logits)]
     offset += keep+1
   end
 end
@@ -73,11 +77,16 @@ Citron::Qwen4Verifier.open(model,capacity,looped:adapter,batch:batch) do |v|
   offset = 0
   partial_ms = []
   cases.each_with_index do |(width,keep),n|
-    expected,next_row,digest = reference[n]
+    expected,first_digest,next_row,digest = reference[n]
     # Deliberately make the rejected suffix different from the subsequent replay.
     candidates = suffix.slice(offset,keep) + suffix.slice(offset+32,width-keep)
     rows = v.verify(candidates)
-    abort "wrong block logits at width #{width}, keep #{keep}" unless rows.first(keep)==expected
+    # Compare the whole first distribution before committing anything. This
+    # catches small numerical differences even when the selected IDs agree.
+    if first_digest && Digest::SHA256.digest(v.audit_logits) != first_digest
+      abort "wrong first-row logits before commit at width #{width}, keep #{keep}"
+    end
+    abort "wrong block candidates at width #{width}, keep #{keep}" unless rows.first(keep)==expected
     t = clock
     defer = n.odd?
     v.commit(keep,defer:defer)
@@ -98,5 +107,5 @@ Citron::Qwen4Verifier.open(model,capacity,looped:adapter,batch:batch) do |v|
   compact = v.active_weight_bytes(gguf:true)
   puts "active GGUF weights %.3f GB/token, GPU packing adds %.3f GB/token" %
     [compact/1e9,(v.active_weight_bytes-compact)/1e9]
-  puts "#{cases.size} accepted-prefix cases matched sequential candidate rows and full next-token logits"
+  puts "#{cases.size} accepted-prefix cases matched sequential candidates, first retained logits and full next-token logits"
 end

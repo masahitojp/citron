@@ -1,0 +1,69 @@
+#!/usr/bin/env ruby
+# Same warm-up and prompt history on both paths. Compare all first-token
+# logits, generated IDs, and cache hits including after a suffix edit.
+require_relative '../lib/citron/prompt_cache'
+require 'digest'
+
+abort "Usage: #{$0} MODEL.gguf LONG_PROMPT.txt [DRAFT.gguf]" unless ARGV.size.between?(2,3)
+$stdout.sync = true
+path,file,draft = ARGV
+abort 'Expected Radeon 890M' unless Citron::Compute.probe_gpu(nil).include?('Radeon 890M')
+model = Citron::GGUF.new(path)
+vocab = Citron::Vocab.open(path)
+sampling = Citron::Sampling.new(reasoning:'off',temperature:0,presence_penalty:0,draft:draft)
+# The ordinary completion head does not export raw logits. Use verifier
+# graphs for both halves of this audit, including when no draft is loaded.
+module AuditHead
+  def self.first = @first
+  def self.reset = @first = nil
+  def self.capture(v) = @first ||= Digest::SHA256.hexdigest(v.audit_logits)
+  def step(id)
+    super.tap { AuditHead.capture(self) }
+  end
+end
+module UseVerifier
+  def open(*args,**options,&block)
+    super(*args,**options.merge(ordinary:false),&block)
+  end
+end
+Citron::Qwen4Verifier.prepend(AuditHead)
+Citron::Qwen4Verifier.singleton_class.prepend(UseVerifier)
+begin
+  tokens = Citron::Vocab.tokens(vocab,sampling.format_prompt(File.binread(file)))
+  abort 'Need at least 4096 input tokens' if tokens.size < 4096
+  # 481 prefill tokens leave one scalar row: no specialized sub-32 tail.
+  inputs = {'warm'=>tokens.first(482)}
+  32.times { |n| inputs["tail#{n}"]=tokens.first(33+n) }
+  inputs['512']=tokens.first(512)
+  inputs['2048']=tokens.first(2048)
+  inputs['4096']=tokens.first(4096)
+  inputs['edit']=tokens.first(4050)+tokens.last(32)
+  reference = {}
+  %w[0 1].each do |mode|
+    ENV['CITRON_FAST_TTFT'] = mode
+    cache = Citron::PromptCache.new(model,vocab,65_536,draft:draft,sessions:1)
+    begin
+      inputs.each do |key,ids|
+        AuditHead.reset
+        output=[]
+        first=nil
+        start=Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        cache.generate(ids,8,sampling:sampling,seed:42,reuse:key=='edit') do |id|
+          first ||= Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          output << id
+        end
+        abort "#{key}: no logits" unless AuditHead.first
+        result=[AuditHead.first,output,cache.cached_tokens]
+        reference[key] ||= result
+        abort "#{key}: mismatch: #{reference[key].inspect} vs #{result.inspect}" unless reference[key]==result
+        elapsed = first ? format('%.3f s',first-start) : 'EOS'
+        puts '%s %-8s %4d cached, %s' % [mode,key,cache.cached_tokens,elapsed]
+      end
+    ensure
+      cache.close
+    end
+  end
+  puts "#{inputs.size} cases matched: first full logits, output IDs and cache hits"
+ensure
+  Citron::Vocab.close(vocab)
+end

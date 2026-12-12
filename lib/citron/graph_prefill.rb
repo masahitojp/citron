@@ -25,7 +25,7 @@ module Citron
           names = params.unpack('L16')[4,2].reject(&:zero?).map { |offset| @weight_labels.fetch(offset,'?') }
           label = "#{label} #{names.join('+')}"
         end
-        sums[label] += ms
+        sums[@tuning_labels&.[](dispatches[i]) || label] += ms
       end
       sums
     end
@@ -41,8 +41,8 @@ module Citron
     def token_fields(op) = TOKEN_ARGS.fetch(op)
     def serial_op?(op) = [1,2].include?(op)
 
-    def prompt_kernel(shader, formats = nil, storage: nil)
-      @prompt_kernels[[shader, formats, storage]] ||= KERNELS.size + @variants.size + @prompt_kernels.size
+    def prompt_kernel(shader, formats = nil, storage: nil, wave64: false)
+      @prompt_kernels[[shader, formats, storage, wave64]] ||= KERNELS.size + @variants.size + @prompt_kernels.size
     end
 
     def prompt_operations = @dispatches

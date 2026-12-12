@@ -46,9 +46,11 @@ module Citron
       fresh = ids.size - @cached_tokens - (limit.zero? ? 1 : 0)
       timings&.start_prompt(fresh, @cached_tokens)
       @drafter&.flush_injection
+      suffix = suffix_checkpoint(boundary)
       while @target.position < boundary
         pos = @target.position
         stop = [boundary, (pos / SPACING + 1) * SPACING].min
+        stop = suffix if suffix && pos < suffix && suffix < stop
         if @drafter && stop-pos > 2048
           # Everything before this suffix falls out of the drafter's sliding window.
           @drafter.rewind(nil)
@@ -61,7 +63,7 @@ module Citron
             @drafter.inject(first+i,[32,n-i].min,source_row:i-retained)
           end
         end
-        checkpoint(stop)
+        checkpoint(stop, suffix)
       end
       if limit.zero?
         timings&.finish_prompt
@@ -75,7 +77,7 @@ module Citron
       timings&.finish_prompt
       if @drafter
         @drafter.inject(boundary,1,defer:true)
-        adaptive = DFlash2::AdaptiveWindow.new if sampling.greedy_throughout?
+        adaptive = DFlash2::AdaptiveWindow.new(device: @target.device, batch: @prefill_batch, prompt: ids) if sampling.greedy_throughout?
         DFlash2.decode(@target,@drafter,@vocab,token,limit,@capacity,8,sampling,rng,
                        Random.new(seed ^ 0x85ebca6b),0.35,adaptive,&emit)
       else
@@ -96,16 +98,21 @@ module Citron
 
     def bind(sampling,prompt_tokens)
       # Record the long-prompt schedules once; the same graphs accept short tails.
-      batch = Qwen4.prefill_batch(@capacity, model: @model, capacity: @capacity, verifier: !!@draft, looped: @looped)
+      @prefill_batch ||= Qwen4.prefill_batch(@capacity, model: @model, capacity: @capacity,
+                                             verifier: !!@draft, looped: @looped, gpu_index: @gpu_index)
+      batch = @prefill_batch
       candidates = sampling.greedy_throughout? ? 1 : sampling.top_k
       key = [batch,candidates,sampling.presence_penalty,sampling.repetition_penalty]
       return if key == @configuration
       park(@session_limit) if @target
       release_graph
       @lifetime = Compute::Lifetime.new
+      # Only accelerate the scalar remainder. The first request still sets
+      # the same bulk and short prefill schedules as the reference path.
+      fast_tail = batch == 256 && ENV['CITRON_FAST_TTFT'] == '1'
       draft = DraftGraph.new(@draft,8,target:@model) if @draft
       Qwen4Verifier.open(@model,@capacity,gpu_index:@gpu_index,langfix:@langfix,candidates:candidates,sampling:sampling,
-                         taps:draft ? draft.taps : [],batch:batch,ordinary:!draft,looped:@looped,device_features:true,
+                         taps:draft ? draft.taps : [],batch:batch,ordinary:!draft,fast_tail:fast_tail,looped:@looped,device_features:true,
                          lifetime:@lifetime,prompt_tokens:prompt_tokens) do |target|
         @target = target
         draft&.run(buffers:target.draft_buffers,lifetime:@lifetime) { |handle| @drafter = handle }
@@ -178,8 +185,21 @@ module Citron
                             @drafter&.snapshot,points,bytes)
     end
 
-    def checkpoint(position)
-      @checkpoints.delete_if { |n,_| n % SPACING != 0 }
+    # Keep one fallback 128–383 tokens before the end for edits to the last
+    # question. Skip it near a regular checkpoint or when it would evict one.
+    def suffix_checkpoint(boundary)
+      return unless @prefill_batch == 256 && boundary % SPACING >= 1024
+      candidate = (boundary - 128) / @prefill_batch * @prefill_batch
+      return if candidate < @target.position && !@checkpoints.key?(candidate)
+      regular = @checkpoints.count { |n,_| n % SPACING == 0 }
+      regular += boundary / SPACING - @target.position / SPACING
+      required = regular + 2 # fallback and final state
+      return if required > MAX_CHECKPOINTS || required * state_bytes + parked_bytes > @budget
+      candidate
+    end
+
+    def checkpoint(position, suffix)
+      @checkpoints.delete_if { |n,_| n % SPACING != 0 && n != suffix }
       bytes = state_bytes
       return if bytes > @budget
       @checkpoints.shift while !@checkpoints.empty? &&

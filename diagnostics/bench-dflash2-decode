@@ -1,0 +1,123 @@
+#!/usr/bin/env ruby
+require 'optparse'
+require_relative '../lib/citron/prompt_cache'
+
+# Measure after the first token. Reuse the same prompt state between repeats,
+# but rebuild the verifier when switching subgroup policy.
+$stdout.sync = true
+capacity, limit, repeats = 131_072, 256, 3
+compare_cost = compare_table = compare_reuse = false
+presence = nil
+comparisons = []
+# Read the decoder's counters outside the timed section.
+module RoundCounts
+  attr_reader :last_counts
+  def decode(*args)
+    super.tap { |result| @last_counts = result.values_at(0,2,3) << (args.last&.branch&.uses || 0) }
+  end
+end
+Citron::DFlash2.singleton_class.prepend(RoundCounts)
+parser = OptionParser.new do |o|
+  o.banner = "Usage: #{$0} [options] MODEL.gguf DRAFT.gguf PROMPT.txt [...]"
+  o.on('--context-size N', Integer) { |n| capacity = n }
+  o.on('--max-output-tokens N', Integer) { |n| limit = n }
+  o.on('--repeats N', Integer) { |n| repeats = n }
+  o.on('--short-reuse', 'Compare MoE gate reuse at verifier widths 2 and 3') { compare_reuse = true }
+  o.on('--cost', 'Compare the legacy 890M cost profile against default') { comparisons << '890m' }
+  o.on('--adaptive', 'Compare calibrated 890M windows against default') { comparisons << '890m-v2' }
+  o.on('--branch', 'Compare deferred branches on the calibrated profile') { comparisons << 'branch' }
+  o.on('--variable', 'Compare variable lookup with fixed four-token lookup on v2') { comparisons << 'variable' }
+  o.on('--presence-penalty N', Float) { |n| presence = n }
+  o.on('--decode-table', 'Compare the current verifier tuning table against Wave32') { compare_table = true }
+end
+parser.parse!
+abort 'Choose one comparison' if comparisons.size+[compare_table,compare_reuse].count(true) > 1
+compare_cost = comparisons.first
+feature = %w[branch variable].include?(compare_cost)
+if feature
+  abort 'Requires short-width reuse' if ENV['CITRON_SHORT_REUSE']=='0'
+  ENV['CITRON_DFLASH2_COST'] = '890m-v2'
+end
+abort parser.to_s unless ARGV.size >= 3 && limit >= 2 && repeats.positive?
+path, draft, *prompts = ARGV
+abort 'Expected Radeon 890M' unless Citron::Compute.probe_gpu(nil).include?('Radeon 890M')
+model = Citron::GGUF.new(path)
+Citron::Generation.validate_model(model,capacity)
+table = ENV.fetch('CITRON_DECODE_TUNING',Citron::VulkanTuning::DECODE_PATH)
+if compare_table
+  ENV.delete('CITRON_VERIFY_WAVE32')
+  abort 'No matching decode table' unless Citron::VulkanTuning.load_decode(model,nil,256)&.any?
+elsif !compare_cost && !compare_reuse
+  ENV['CITRON_DECODE_TUNING'] = 'off'
+end
+label = if compare_reuse then 'short_reuse'
+        elsif compare_table then 'table'
+        elsif feature then compare_cost
+        elsif compare_cost then 'cost'
+        else 'wave32'
+        end
+sampling = Citron::Sampling.new(reasoning:'off',temperature:0,draft:draft,presence_penalty:presence)
+vocab = Citron::Vocab.open(path)
+begin
+  inputs = prompts.to_h do |file|
+    ids = Citron::Vocab.tokens(vocab,sampling.format_prompt(File.binread(file)))
+    abort "#{file}: prompt and output exceed context size" if ids.size+limit > capacity
+    [file,ids]
+  end
+  reference = {}
+  (compare_cost ? [nil] : %w[0 1]).each do |wave|
+    if compare_reuse
+      ENV['CITRON_SHORT_REUSE'] = wave
+    elsif compare_table
+      ENV['CITRON_DECODE_TUNING'] = wave == '0' ? 'off' : table
+    elsif wave
+      ENV['CITRON_VERIFY_WAVE32'] = wave
+    end
+    cache = Citron::PromptCache.new(model,vocab,capacity,draft:draft,sessions:1)
+    begin
+      inputs.each do |file,ids|
+        results = Hash.new { |h,k| h[k] = [] }
+        totals = Hash.new { |h,k| h[k] = [0,0,0,0] }
+        modes = if feature then %w[off on]
+                elsif compare_cost then ['default',compare_cost]
+                else [wave]
+                end
+        abort "#{file}: variable lookup requires >=1024 prompt tokens" if label=='variable' && ids.size<1024
+        repeats.times do |i|
+          modes.reverse! if i.positive?
+          modes.each do |mode|
+            case label
+            when 'branch' then ENV['CITRON_DFLASH2_BRANCH'] = mode=='on' ? '1' : '0'
+            when 'variable' then ENV['CITRON_DFLASH2_LOOKUP'] = mode=='on' ? 'variable' : '1'
+            when 'cost' then ENV['CITRON_DFLASH2_COST'] = mode
+            end
+            output = []
+            first = last = nil
+            cache.generate(ids,limit,sampling:sampling,seed:42,reuse:true) do |id|
+              last = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+              first ||= last
+              output << id
+            end
+            abort "#{file}: need at least two generated tokens" if output.size < 2
+            reference[file] ||= output
+            abort "#{file}: token sequence differs; comparison invalid" unless output == reference[file]
+            results[mode] << (output.size-1)/(last-first)
+            Citron::DFlash2.last_counts.each_with_index { |value,j| totals[mode][j] += value }
+          end
+        end
+        results.each do |mode,rates|
+          sorted = rates.sort
+          median = (sorted[(repeats-1)/2] + sorted[repeats/2])/2
+          rounds,proposed,accepted,branches = totals[mode]
+          puts '%s %s=%s input=%d output=%d median=%.2f tok/s runs=%s rounds=%d accepted=%d/%d (%.1f%%) branches=%d' %
+            [file,label,mode,ids.size,reference[file].size,median,rates.map { |r| r.round(2) }.join(','),
+             rounds,accepted,proposed,100.0*accepted/[1,proposed].max,branches]
+        end
+      end
+    ensure
+      cache.close
+    end
+  end
+ensure
+  Citron::Vocab.close(vocab)
+end

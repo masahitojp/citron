@@ -1,0 +1,128 @@
+#!/usr/bin/env ruby
+# Estimate branching opportunities without ever feeding sibling rows to a
+# causal GPU verifier. Rates are model estimates, NOT measured throughput.
+require 'optparse'
+require 'json'
+require_relative '../lib/citron/prompt_cache'
+
+module TreeReplay
+  # Latency priors in units of one anchor-only round. The fork surcharge is
+  # charged once if the selected block contains any non-first child.
+  COST = Citron::DFlash2::AdaptiveWindow::REUSE_COST_890M
+  Node = Struct.new(:mass,:path,:pred,:side)
+
+  def self.plan(raw,fanout,surcharge)
+    root = Node.new(1.0,[],0,false)
+    queue = []
+    chosen = []
+    branch = false
+    best = expected = 1.0
+    parent = root
+    length = 0
+    7.times do
+      row = parent.path.size*1088
+      ids = raw.unpack('e16',offset:row).map(&:to_i)
+      logits = raw.unpack('e16',offset:row+64*(1+parent.pred))
+      probs = Citron::Sampling.distribution(ids,logits,1.0)
+      ids.each_index.sort_by { |i| [-probs.fetch(ids[i],0.0),i] }.first(fanout).each_with_index do |i,rank|
+        mass = parent.mass * probs.fetch(ids[i],0.0)**1.3
+        queue << Node.new(mass,parent.path+[ids[i]],i,rank>0)
+      end
+      parent = queue.delete_at(queue.each_index.max_by { |i| queue[i].mass })
+      chosen << parent
+      branch ||= parent.side
+      expected += parent.mass
+      rate = expected/(COST[chosen.size]+(branch ? surcharge : 0))
+      if rate > best
+        best = rate
+        length = chosen.size
+      end
+    end
+    chosen.first(length)
+  end
+
+  def self.evaluate(lattices,output,fanout,surcharge)
+    pos = rounds = forks = side_hits = slots = 0
+    cost = 0.0
+    while pos < output.size-1
+      # The search above is blind to the target sequence. Only now score the
+      # prefix-closed plan against the recorded greedy reference.
+      nodes = plan(lattices.fetch(pos),fanout,surcharge)
+      fork = nodes.any?(&:side)
+      cost += COST[nodes.size]+(fork ? surcharge : 0)
+      forks += 1 if fork
+      slots += nodes.size
+      hits = nodes.select { |n| output.slice(pos+1,n.path.size)==n.path }
+      side_hits += hits.count(&:side)
+      pos += 1+hits.size
+      rounds += 1
+    end
+    {fanout:fanout,rounds:rounds,slots:slots,forks:forks,side_hits:side_hits,estimated_cost:cost.round(4)}
+  end
+
+  module Capture
+    def lattice(*)
+      super.tap { |raw| TreeReplay.rows << raw.dup }
+    end
+  end
+  module Scalar
+    def choose(*)
+      @selected = []
+      0
+    end
+  end
+  class << self
+    attr_accessor :rows
+    def report(file,output,surcharge)
+      raise 'missing reference or forecasts' unless output.size>1 && rows.size>=output.size-1
+      results = [1,2,3].map { |n| evaluate(rows,output,n,surcharge) }
+      puts JSON.generate(file:file,tokens:output.size,surcharge:surcharge,estimates:results)
+    end
+  end
+end
+
+if $PROGRAM_NAME == __FILE__
+  limit,surcharge,offline = 256,0.0,false
+  parser = OptionParser.new do |o|
+    o.banner = "Usage: #{$0} [options] MODEL.gguf DRAFT.gguf PROMPT.txt [...]"
+    o.on('--max-output-tokens N',Integer) { |n| limit=n }
+    o.on('--surcharge R',Float,'Extra cost per fork in units of one anchor-only round') { |n| surcharge=n }
+    o.on('--offline','Read PREFIX.ids ([prompt,output]) and PREFIX.lattice instead of running a model') { offline=true }
+  end
+  parser.parse!
+  abort parser.to_s unless limit>1 && surcharge.finite? && surcharge>=0 && ARGV.size>=(offline ? 1 : 3)
+  if offline
+    ARGV.each do |file|
+      _,output=JSON.parse(File.read(file+'.ids'))
+      TreeReplay.rows=File.open(file+'.lattice','rb') do |f|
+        Array.new([output.size,limit].min-1) do
+          raw=f.read(7*1088)
+          abort "#{file}: truncated lattice" unless raw&.bytesize==7*1088
+          raw
+        end
+      end
+      TreeReplay.report(file,output.first(limit),surcharge)
+    end
+    exit
+  end
+  Citron::DraftGraph.prepend(TreeReplay::Capture)
+  Citron::DFlash2::AdaptiveWindow.prepend(TreeReplay::Scalar)
+  path,draft,*files=ARGV
+  model=Citron::GGUF.new(path)
+  vocab=Citron::Vocab.open(path)
+  begin
+    sampling=Citron::Sampling.new(reasoning:'off',temperature:0,presence_penalty:0,draft:draft)
+    cache=Citron::PromptCache.new(model,vocab,65536,draft:draft,sessions:1)
+    files.each do |file|
+      ids=Citron::Vocab.tokens(vocab,sampling.format_prompt(File.binread(file)))
+      abort 'insufficient context for draft' if ids.size+limit+8>65536
+      TreeReplay.rows=[]
+      output=[]
+      cache.generate(ids,limit,sampling:sampling,seed:42,reuse:true) { |id| output << id }
+      TreeReplay.report(file,output,surcharge)
+    end
+  ensure
+    cache&.close
+    Citron::Vocab.close(vocab)
+  end
+end

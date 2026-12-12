@@ -13,7 +13,13 @@ module Citron
     STATE_OPERANDS = {1=>3,28=>5,29=>2}.freeze
     attr_reader :raw_logits, :vocab_size, :tap
 
-    def initialize(*args, taps: [], device_features: false, **kwargs)
+    def self.short_reuse?(gpu_index, batch)
+      batch < 1024 && ENV['CITRON_SHORT_REUSE'] != '0' && Compute.probe_gpu(gpu_index).include?('Radeon 890M')
+    end
+
+    def initialize(*args, taps: [], device_features: false, decode_tuning: nil, short_reuse: false, **kwargs)
+      @short_reuse = short_reuse
+      @decode_tuning = decode_tuning
       @prefix_states = {}
       @recurrent_commits = []
       @device_features = device_features
@@ -43,6 +49,17 @@ module Citron
     end
 
     private
+
+    # The 890M handles short, multi-row projections faster in 32-lane waves.
+    # Keep the full prefill kernels and other GPUs on their existing paths.
+    def variant_loader(shader)
+      return :add_wave32_variant if shader == 'qwen4_gate256' || shader.start_with?('qwen4_verify_pair')
+      if %w[tile_prompt qwen4_verify2 qwen4_verify4 qwen4_verify_partial].include?(shader) &&
+         ENV['CITRON_VERIFY_WAVE32'] != '0' && Compute.device_name(@ctx).include?('Radeon 890M')
+        return :add_wave32_variant
+      end
+      super
+    end
 
     # DFlash2 consumes each tapped attention block's normalized, gated input.
     def mix(x, prefix, **kwargs)
@@ -136,6 +153,37 @@ module Citron
       super
     end
 
+    # Keep the same operands, storage layout and barriers. Only the paired
+    # projection changes the grid: a workgroup writes twice as many rows.
+    def tune_verification(width, dispatches)
+      kernels = @prompt_kernels.invert
+      @tuning_labels ||= {}.compare_by_identity if ENV['CITRON_PROFILE_VERIFY_WIDTH']
+      dispatches.each do |op|
+        shader, formats = kernels[op[0]]
+        case shader
+        when 'tile_prompt', 'qwen4_verify2', 'qwen4_verify4', 'qwen4_verify_partial'
+          args = op[1].unpack('L16')
+          key = "projection:#{width}:#{args[3]}x#{args[9]}:#{formats.join(':')}"
+          case @decode_tuning[key]
+          when 'wave64'
+            op[0] = prompt_kernel(shader,formats,wave64:true)
+          when 'paired'
+            first, second = formats
+            next unless [2,4,8].include?(width) && op[2].is_a?(Integer) && op[2].even? &&
+                        (first & 255) >= 32 && (first & LANGFIX_HEAD).zero? && second.zero? && args[10].zero?
+            op[0] = prompt_kernel("qwen4_verify_pair#{width}",formats)
+            op[2] /= 2
+          end
+        when 'qwen4_ffn_reuse_gate'
+          key = "gate:#{width}:#{formats.join(':')}"
+          op[0] = prompt_kernel('qwen4_gate256',formats) if @decode_tuning[key] == 'wg256'
+        else
+          next
+        end
+        @tuning_labels[op] = key if @tuning_labels
+      end
+    end
+
     def build_prompt_schedule
       max_batch = @batch
       raise 'verifier needs storage for at least eight rows' if max_batch < 8
@@ -155,6 +203,7 @@ module Citron
           mark_independent_projections(@prompt_dispatches) { |op| [op[0],op[1].unpack('L16')] }
           @verify[width] = [@prompt_base,@prompt_params,@prompt_dispatches]
         end
+        tune_verification(width,@verify[width].last) if @decode_tuning
       end
       @param_prefixes = nil
       # Kernel ids are final once the layers have registered their weights.
@@ -218,7 +267,7 @@ module Citron
           # independent; the last dispatch's barrier covers them all.
           @recurrent_commits.each_with_index do |(inputs,coefficients,state,kh,vh),i|
             params = [inputs,coefficients,state,0,kh,vh,rows,0].fill(0,8...16).pack('L16')
-            record_grid(ctx,@commit_kernel,params,128*vh/2,1,i+1 < @recurrent_commits.size)
+            record_grid(ctx,@commit_kernel,params,128*vh/8,1,i+1 < @recurrent_commits.size)
           end
         end
         # Only the explicit logits audit submits SAVE on the output head.
@@ -231,23 +280,26 @@ module Citron
   class Qwen4Verifier
     attr_reader :position, :device
 
-    def self.open(model, capacity, gpu_index: nil, langfix: false, candidates: 20, sampling: nil, taps: [], batch: 32, device_features: false, prompt_tokens: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), ordinary: false, looped: nil, lifetime: nil, &work)
+    def self.open(model, capacity, gpu_index: nil, langfix: false, candidates: 20, sampling: nil, taps: [], batch: 32, device_features: false, prompt_tokens: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), ordinary: false, fast_tail: false, looped: nil, lifetime: nil, tuning: :auto, decode_tuning: :auto, &work)
       raise ArgumentError, 'invalid context' unless capacity.between?(1,model.metadata.fetch('qwen4exp.context_length'))
       raise ArgumentError, 'invalid candidate count' unless candidates.between?(1,64)
       layers = model.metadata.fetch('qwen4exp.block_count')-model.metadata.fetch('qwen4exp.nextn_predict_layers')
-      options = {split_ffn: split_ffn, prompt_tokens: prompt_tokens, prompt_cache_layer: layers-1}
-      if ordinary
+      tuning = VulkanTuning.load(model, gpu_index, batch) if tuning == :auto
+      options = {split_ffn: split_ffn, prompt_tokens: prompt_tokens, prompt_cache_layer: layers-1, tuning: tuning}
+      if ordinary && !fast_tail
         groups = Qwen4CompletionGraph.groups(model,0...layers,capacity,batch,looped:looped,**options)
         groups << Qwen4.new(model,[],capacity,logits:true,langfix:langfix,candidates:candidates,sampling:sampling)
       else
-        groups = Qwen4VerifierGraph.groups(model,0...layers,capacity,batch,taps:taps,looped:looped,device_features:device_features,**options)
-        groups << Qwen4VerifierGraph.new(model,[],capacity,batch:8,logits:true,langfix:langfix,candidates:candidates,sampling:sampling)
+        decode_tuning = VulkanTuning.load_decode(model,gpu_index,batch) if decode_tuning == :auto
+        options[:short_reuse] = Qwen4VerifierGraph.short_reuse?(gpu_index,batch)
+        groups = Qwen4VerifierGraph.groups(model,0...layers,capacity,batch,taps:taps,looped:looped,device_features:device_features,decode_tuning:decode_tuning,**options)
+        groups << Qwen4VerifierGraph.new(model,[],capacity,batch:8,logits:true,langfix:langfix,candidates:candidates,sampling:sampling,decode_tuning:decode_tuning)
       end
       embedding = Qwen4Embedding.new(model)
       lifetime&.defer { embedding.close }
       bind = lambda do |active,device|
         if active.size == groups.size
-          work.call(new(active,embedding,capacity,candidates,device,batch,sampling,track: !!lifetime))
+          work.call(new(active,embedding,capacity,candidates,device,batch,sampling,track: !!lifetime,fast_tail:fast_tail))
         else
           g = groups.fetch(active.size)
           prev = [active.last[1],active.last[0].output] unless active.empty?
@@ -261,7 +313,8 @@ module Citron
       embedding&.close unless lifetime
     end
 
-    def initialize(active, embedding, capacity, candidates, device, batch, sampling=nil, track: false)
+    def initialize(active, embedding, capacity, candidates, device, batch, sampling=nil, track: false, fast_tail: false)
+      @fast_tail = fast_tail
       @active, @embedding, @capacity, @candidates, @device = active, embedding, capacity, candidates, device
       @batch = batch
       @chain = active.map { |_,ctx,_| ctx }
@@ -313,13 +366,23 @@ module Citron
       raise 'pending verification' if @pending
       raise RangeError, 'prompt exceeds context' if @position+ids.size > @capacity
       offset = 0
-      widths = [[@batch,1]] + @active.first.first.tail_modes + [[1,0]]
+      widths = [[@batch,1]] + @active.first.first.tail_modes
       widths.each do |width,mode|
         while offset+width <= ids.size
           forward(ids.slice(offset,width),mode,false)
           yield(@position-width,width) if block_given?
           offset += width
         end
+      end
+      # The verifier and scalar step share DeltaNet arithmetic. Run only
+      # the trunk on real prompt tokens, then commit every row before the
+      # next target read. No candidate selection or draft model is needed.
+      while offset < ids.size
+        width = @fast_tail ? [8,ids.size-offset].min : 1
+        forward(ids.slice(offset,width),Qwen4VerifierGraph::WIDTH_MODES.fetch(width),false)
+        @deferred_restore = Qwen4VerifierGraph::COMMIT_MODES.fetch(width) if width > 1
+        yield(@position-width,width) if block_given?
+        offset += width
       end
     end
 

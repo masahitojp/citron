@@ -1,4 +1,5 @@
 require_relative 'graph'
+require_relative 'vulkan_tuning'
 require_relative 'sampling'
 require_relative 'langfix'
 
@@ -16,10 +17,13 @@ module Citron
     BACKBONE_MATRIX_FORMATS = %w[Q4_K Q5_K Q6_K IQ4_XS].map { |type| TILES.fetch(type).first }.freeze
     attr_reader :ple_input
 
-    def self.prefill_batch(tokens, verifier: false, model: nil, capacity: nil, looped: nil)
+    def self.prefill_batch(tokens, verifier: false, model: nil, capacity: nil, looped: nil, gpu_index: nil)
       return 32 if tokens < 4096
       # Leave room for the two extra passes' KV and recurrent state at 256K.
       return 128 if looped
+      # Keep 128-row matrix kernels, but avoid the 512-row submissions that
+      # triggered device loss on RADV STRIX1.
+      return 256 if Compute.probe_gpu(gpu_index).include?('Radeon 890M')
       if tokens >= 32_768 && model &&
          model.metadata['general.file_type'] == 23 && model.metadata['general.name'] == 'Qwen4 35B A3B GSQ-RCO' &&
          model.tensors['blk.0.ffn_gate_exps.weight']&.type == 'IQ2_XXS' &&
@@ -35,7 +39,9 @@ module Citron
       verifier ? 512 : 768
     end
 
-    def initialize(*args, candidates: 0, langfix: false, sampling: nil, batch: 1, checkpoints: true, prompt_cache_layer: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), **kwargs)
+    def initialize(*args, candidates: 0, langfix: false, sampling: nil, batch: 1, checkpoints: true, prompt_cache_layer: nil, split_ffn: ENV.key?('CITRON_SPLIT_FFN'), tuning: nil, **kwargs)
+      @tuning = tuning if batch == 256
+      @tuning_labels = {}.compare_by_identity if @tuning && ENV['CITRON_PROFILE_PROMPT']
       raise ArgumentError, 'supported batches are 1 through 32 or 64, 128, 256, 512, 768, 1024, 2048, 4096 or 8192' unless batch.between?(1,32) || [64,128,256,512,768,1024,2048,4096,8192].include?(batch)
       @prompt_cache_layer = prompt_cache_layer
       @unused_prompt_queries = []
@@ -235,6 +241,8 @@ module Citron
       jobs = @batch * meta('expert_used_count')
       @expert_tile = if @batch >= 512
                        16
+                     elsif @batch == 256
+                       8
                      elsif @batch >= 64
                        4
                      else
@@ -611,7 +619,12 @@ module Citron
         end
         if (@batch%128).zero? && (first & 255) == TILES.fetch('Q8_0').first &&
            second.zero? && args[9]>=2048 && (args[9]%128).zero? && (args[3]%64).zero?
-          @prompt_dispatches << [prompt_kernel('qwen4_dense_wmma'),args.pack('L16'),args[9]/128,@batch/128]
+          key = "dense:#{args[3]}x#{args[9]}" if @tuning && @batch == 256
+          small = key && @tuning[key] == 'small'
+          tile = small ? 64 : 128
+          shader = small ? 'qwen4_small_wmma' : 'qwen4_dense_wmma'
+          @prompt_dispatches << [prompt_kernel(shader),args.pack('L16'),args[9]/tile,@batch/tile]
+          @tuning_labels[@prompt_dispatches.last] = key if @tuning_labels && key
           return
         end
         if (@batch % 128).zero? && second.zero? && BACKBONE_MATRIX_FORMATS.include?(first) &&
@@ -693,16 +706,25 @@ module Citron
         end
         shader = @expert_tile == 1 ? 'qwen4_expert_prompt' : "qwen4_expert_tile#{@expert_tile}"
         groups_x = groups.first
-        if @expert_tile == 16 && groups_x.even? && (first & 255) >= 32 &&
-           (second.zero? || second >= 32) && args[6].zero? && args[7].zero?
-          shader = 'qwen4_routed16_prompt'
-          groups_x /= 2
+        if groups_x.even? && (first & 255) >= 32 && (second.zero? || second >= 32) &&
+           args[6].zero? && args[7].zero?
+          key = "expert:#{args[3]}x#{args[9]}:#{first}:#{second}" if @expert_tile == 8 && @tuning
+          # Both variants use the same sorted jobs. Pairing doubles the rows
+          # per group; a 64-thread group processes half the standard rows.
+          if @expert_tile == 16 || (key && @tuning[key] == 'paired')
+            shader = "qwen4_routed#{@expert_tile}_prompt"
+            groups_x /= 2
+          elsif key && @tuning[key] == 'wg64'
+            shader = 'qwen4_expert8_wg64'
+            groups_x *= 2
+          end
         end
         kernel = prompt_kernel(shader,[first,second])
         args = args.dup
         args[15] = @expert_order
         if @expert_tile > 1
           @prompt_dispatches << [kernel,args.pack('L16'),groups_x,@ordered_jobs/@expert_tile]
+          @tuning_labels[@prompt_dispatches.last] = key if @tuning_labels && key
           return
         end
       end
@@ -909,9 +931,9 @@ module Citron
     # Routed and shared experts with the residual combination, for decode,
     # verification rows and short prefill tails. One row: qwen4_ffn_input,
     # qwen4_ffn_gate, qwen4_ffn_down. Verification rows add per-row router
-    # input (qwen4_ffn_verify_input) and, from four rows, decode each expert
-    # once for all rows (qwen4_ffn_plan, qwen4_ffn_reuse_gate,
-    # qwen4_ffn_verify_down). All layers share one device scratch.
+    # input (qwen4_ffn_verify_input). The plan groups positions by expert
+    # so gate/up weights are read once per expert, even for two or three
+    # rows on the 890M. Down still accumulates slots in router order.
     def ffn_unit(first_op, last_op, layer, input, residual, injection, output)
       return unless @emb == 2048 && meta('expert_used_count') == 8 && meta('expert_count') == 256 && streams == 4
       fetch = ->(name) { weight("ffn_#{name}.weight") }
@@ -931,7 +953,7 @@ module Citron
         verify = @saving_prefix && rows >= 2
         stages = [verify ? [prompt_kernel('qwen4_ffn_verify_input',[0,0]),257+@emb/32,route+[rows],(rows+3)/4] :
                            [prompt_kernel('qwen4_ffn_input'),257+@emb/64,route]]
-        if verify && rows >= 4
+        if verify && (rows >= 4 || @short_reuse)
           stages << [prompt_kernel('qwen4_ffn_plan'),1,[logits,ids,routing,rows],1]
           stages << [prompt_kernel('qwen4_ffn_reuse_gate',[gf,sgf]),16*9,gates]
           stages << [prompt_kernel('qwen4_ffn_verify_down',[df,sdf]),@emb/8,out]
@@ -975,7 +997,7 @@ module Citron
                      kh,vh,eps,stride.(qkvz),stride.(conv_saved)]
             update = [inputs,coefficients,delta_state,core,kh,vh,rows,@position]
             [[prompt_kernel('qwen4_delta_input'),kh+vh*width/256,input,1],
-             [prompt_kernel('qwen4_verify_delta'),delta_op[1]/2,update,1]]
+             [prompt_kernel('qwen4_verify_delta'),delta_op[1]/8,update,1]]
           end
         end
       end

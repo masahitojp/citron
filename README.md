@@ -50,6 +50,121 @@ llama-quantize --tensor-type 'selector_.*=bf16' Qwen4-35B-A3B-DFlash2-BF16.gguf 
 
 Add `--draft "$draft_gguf"` to either Citron command below to enable DFlash2.
 
+### Experimental Radeon 890M (RADV)
+
+With the two UD-Q4_K_XL shards in one directory, set `model` to the first shard and use the Q8_0 drafter prepared above. For example:
+
+```sh
+bin/citron --model "$model" --draft "$draft_gguf" --context-size 8192 \
+  --reasoning off --temperature 0 --max-output-tokens 256 < prompt.txt
+```
+
+On the 890M, automatic prefill uses batch 256 for 4,096 tokens or more, 32 for shorter prompts, and at most 128 with the three-pass adapter. The server selects the batch from the context capacity so it can reuse one graph across requests. Avoid forcing larger batches: batch 512 caused Vulkan device loss on RADV STRIX1. Use `--prefill-batch 32` in CLI mode for a conservative fallback.
+
+Batch 256 uses the eight-token expert shader. On a Radeon 890M with UD-Q4_K_XL and DFlash2, a 4,096-token Ruby-to-Python prompt reached 385 tokens/s prefill and 50 tokens/s decode (256 output tokens, greedy). This is one run; DFlash2 speed depends on how many proposed tokens the target accepts. Omit `--draft` to measure ordinary decoding.
+
+When serving with batch 256, Citron can keep one extra checkpoint 128–383 tokens before the end of the prompt. This lets requests that change only the final question reuse most of a long code prefix. It uses the existing `--cache-ram` budget (about 73 MiB per extra checkpoint in the tested DFlash2 configuration). Send the same `prompt_cache_key` across related requests and keep the prefix unchanged. This does not accelerate the first request.
+
+#### Optional faster time to first token (890M server)
+
+After `rake compile`, prefix the server command with `CITRON_FAST_TTFT=1` to accelerate the scalar prefill remainder at batch 256. The first request still determines the same bulk and short schedules as the standard path. If the first request has 482 tokens, for example, a later 512-token request would normally process its last 31 prefill tokens one by one. The fast path runs the verifier trunk on blocks of 8, 8, 8 and 7 real tokens, commits every row and skips the output head. It shares the scalar DeltaNet arithmetic and never pads input. Without a drafter it also loads verifier schedules, which can increase startup time and memory usage. Leave the variable unset for the original path. CLI generation is unaffected.
+
+Check the two settings on the same request history (all remainders 0–31, 512/2K/4K prompts and a suffix edit):
+
+```sh
+diagnostics/check-fast-ttft "$model" 4k-or-longer.txt "$draft_gguf"
+```
+
+This checks first-token logits across the whole vocabulary, up to eight generated token IDs and cached prefix lengths. Timings include readback for the audit; use a streaming client for end-user TTFT. The comparison does not cover different graph warm-ups, models or drivers.
+
+#### DFlash2 decode on the 890M
+
+The verifier requests Wave32 for short multi-token projections on the Radeon 890M. Use `CITRON_VERIFY_WAVE32=0` to restore the driver's default subgroup selection. This is separate from the prefill tuning table. To compare both modes with the same greedy prompts, excluding prefill and first-token latency:
+
+```sh
+diagnostics/bench-dflash2-decode "$model" "$draft_gguf" prompt.txt
+```
+
+The benchmark runs three times per mode and stops if generated token IDs differ. Changing the prefill batch or the draft confidence cutoff is a different experiment and can change the output.
+
+On the Radeon 890M, DFlash2 also shares MoE gate and up weights across positions at verification widths 2 and 3 (except for shared-workspace batches of 1,024 or more). This uses the same expert plan as widths 4–8. The down projection still accumulates in router order. Set `CITRON_SHORT_REUSE=0` to restore the previous width threshold, or compare the two schedules with the same tuning tables:
+
+```sh
+diagnostics/bench-dflash2-decode --short-reuse "$model" "$draft_gguf" code.txt prose.txt
+```
+
+For an experimental adaptive-window cost profile, start the CLI or server with `CITRON_DFLASH2_COST=890m`. It applies only to Radeon 890M with an eight-token DFlash2 block and adaptive decoding (`--temperature 0` by default for this benchmark). The initial costs predate short-width MoE reuse and use the equal-weight average of normalized per-width median round times on a 4K coding prompt and a Japanese prose prompt, with UD-Q4_K_XL and the Q8 drafter. The first 12 rounds still use the confidence cutoff, and measured timings continue updating the estimates. Unset the variable or use `default` to restore the original profile.
+
+```sh
+diagnostics/bench-dflash2-decode --cost "$model" "$draft_gguf" code.txt prose.txt
+diagnostics/bench-dflash2-decode --adaptive --presence-penalty 0 "$model" "$draft_gguf" code.txt prose.txt
+```
+
+`CITRON_DFLASH2_COST=890m-v2` is an alternative experimental profile for the same device and width with short-width MoE reuse enabled. It uses approximate relative costs for the new schedule and discounts the top-16 draft confidence (`p^1.3`) in the initial hit-rate estimate. It selects a width from the first round rather than warming up for 12 rounds. Both the hit-rate and latency estimates still learn online. This changes how many candidates are checked, not which tokens the drafter predicts. Higher acceptance alone is not evidence of faster decoding: compare tok/s and round counts too.
+
+With v2, `CITRON_DFLASH2_LOOKUP=1` additionally enables experimental prompt-based draft re-ranking for inputs of at least 1,024 tokens. It indexes the final 8,192 prompt tokens. When four consecutive tokens match a span in the index, a draft candidate that followed that span gets a +3 logit bias before greedy selection. The target distribution is unchanged. This is intended for code that reuses text from the prompt, not a general accuracy improvement. The index is rebuilt per request; constructing it can add to first-token latency. For a combined comparison against the unmodified default, run:
+
+```sh
+CITRON_DFLASH2_LOOKUP=1 diagnostics/bench-dflash2-decode --adaptive --presence-penalty 0 "$model" "$draft_gguf" code.txt
+```
+
+Two more opt-in experiments use `CITRON_DFLASH2_COST=890m-v2`:
+
+* `CITRON_DFLASH2_LOOKUP=variable` replaces fixed lookup with the longest 2–12 token suffix found among the 64 most recent matching pairs in the last 8,192 prompt tokens. The bias is +1, +3 or +5 for lengths 2–3, 4–6 or 7–12. Like fixed lookup, it requires a prompt of at least 1,024 tokens. It is not consistently faster than fixed lookup.
+* `CITRON_DFLASH2_BRANCH=1` keeps one deferred alternative when the first proposal fails. If the target correction occurs in the original top 16 and its next two greedy transitions have joint confidence at least 0.68, the next round uses the remaining six lattice rows instead of another draft forecast. The target still verifies one causal path per round; this is **not** simultaneous GPU tree verification. The correction always comes from the target.
+
+`diagnostics/replay-dflash2-tree` separately estimates fanouts 1, 2 and 3 by capturing draft lattices along a scalar greedy reference. The planner sees only draft scores, not future target IDs. `estimated_cost` uses the v2 relative cost prior, not GPU timestamps. `--surcharge` adds a hypothetical cost per branched block in units of one anchor-only round. This is a feasibility estimate, not a throughput benchmark.
+
+```sh
+diagnostics/bench-dflash2-decode --variable --presence-penalty 0 "$model" "$draft_gguf" code.txt
+diagnostics/bench-dflash2-decode --branch --presence-penalty 0 "$model" "$draft_gguf" prose.txt
+diagnostics/replay-dflash2-tree --surcharge 0.04 "$model" "$draft_gguf" prose.txt
+```
+
+`--cost` (legacy) and `--adaptive` (v2) alternate the selected profile against default on the same loaded graph instead of switching the subgroup policy. The benchmark checks output token IDs and reports aggregate accepted/proposed counts across repeats, including the entire last verification block even if generation stops mid-block. This A/B check is not a scalar-equivalence test. To check the verifier against sequential decoding, rebuild the shaders and run:
+
+```sh
+rake compile
+diagnostics/bench-qwen4-verifier --context-size 8192 --prefill-batch 32 "$model" prose.txt
+```
+
+Scalar decoding, verification and prefix commit now share the DeltaNet update and 32-lane reduction order. The diagnostic compares retained candidate rows, the first retained row's full logits before commit, and full logits on the next step after commit. It exercises widths 1–8, including rejected suffixes. This check uses the same prefill schedule on both sides; `diagnostics/check-fast-ttft` separately checks scalar remainder batching.
+
+#### Profiling DFlash2
+
+```sh
+diagnostics/profile-dflash2 --repeats 3 --gpu-replay "$model" "$draft_gguf" code.txt prose.txt > rounds.jsonl
+```
+
+This diagnostic uses greedy decoding with reasoning off, no penalties, a 65,536-token context and a 256-token output limit by default. It records each adaptive round, including the anchor in `width` but not `accepted`. Throughput excludes the first emitted token. `draft_ms` includes deferred feature injection and proposal selection; `verify_ms` includes deferred state restoration. `accept_ms` is the host-side acceptance check. The last round can accept more tokens than the output cap allows it to emit.
+
+`--gpu-replay` runs a separate timestamped pass using the first run's width sequence for each input. It checks verified blocks, accepted prefix lengths and generated token IDs against that run, not against sequential decoding. Divergent replays are excluded and cause a nonzero exit after the remaining prompts have been processed. Only use `replay:false` rows for wall-clock measurements. Replay `gpu_ms` intervals for widths 2–8 can overlap; do not sum them to calculate elapsed time.
+
+#### Vulkan decode autotuning (890M, DFlash2 verifier)
+
+After `rake compile`, use a representative text file (at least 613 tokens with the default nine samples). Keep other GPU workloads idle. The tuner uses only the target model; the second command measures real generation with the drafter:
+
+```sh
+diagnostics/tune-decode "$model" code.txt
+diagnostics/bench-dflash2-decode --decode-table "$model" "$draft_gguf" code.txt prose.txt
+```
+
+For each verification width from 2 to 8, the tuner compares Wave32 with Wave64, paired output rows where applicable, and 256 versus 512 threads for the MoE gate. It replays the same input blocks, checks the candidate rows and full logits after partial commits against the existing verifier, and requires a per-shape median GPU time improvement above 3%. It then disables timestamps and compares the sum of median verification times across widths. This is not a tokens/s measurement. A failing combined check leaves the previous table untouched. The benchmark compares generated token IDs as well as throughput.
+
+The CLI and server load `build/vulkan-decode.json` on the next startup if the GPU, driver, model header and shader hashes match. `--output FILE` and `CITRON_DECODE_TUNING=FILE` select a separate table. `CITRON_DECODE_TUNING=off` disables it without disabling Wave32 or prefill tuning. The table does not apply to ordinary decoding, verification width 1, `CITRON_VERIFY_WAVE32=0`, or shared-workspace batches of 1,024 or more.
+
+#### Vulkan prefill autotuning (890M)
+
+After `rake compile`, close other GPU-heavy workloads and pass a representative plain-text prompt (at least 2,052 tokens by default):
+
+```sh
+diagnostics/tune-vulkan "$model" prompt.txt
+```
+
+The tuner measures batch 256 on the target model, excluding one warmup batch. It compares 64/128 dense matrix tiles and standard, paired-row and 64-thread expert dispatches per shape and format. Each candidate must match the default's full logits for four held-out tokens bit for bit. The tuner uses median GPU times, requires a per-shape win above 3%, and checks the combined schedule before replacing the table. This is a workload-specific check, not a guarantee for other inputs. `--batches 12` needs at least 3,076 tokens.
+
+New CLI and server processes automatically read `build/vulkan-tuning.json` for batch 256. The table is tied to the Vulkan device, driver, model header and shader binaries. Re-run after updates. Use `--output FILE` and `CITRON_VULKAN_TUNING=FILE` for a separate table, or `CITRON_VULKAN_TUNING=off` for a baseline. Use the same `--gpu INDEX` when tuning and running. This tunes prefill, not single-token decoding.
+
 ### Optional three-pass adapter
 
 Download Jason Titus’s [three-pass adapter](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B/resolve/1574631bdf25566d969a65292cc41234da4228c8/mlx/default_t3/loop_adapter_mlx.safetensors) and pass its path with `--looped /path/to/loop_adapter_mlx.safetensors`. Add `--draft "$draft_gguf"` to use DFlash2 with the three-pass target.

@@ -12,7 +12,7 @@ typedef struct { uint64_t device; uint32_t bytes, host; } TransferSpan;
 /* One host-visible storage arena. The caller owns offsets (in 32-bit words)
  * and records its dispatch sequence once, then updates inputs and replays it. */
 struct Compute {
-    int owns_device, profile_mode, recording_mode, wave32;
+    int owns_device, profile_mode, recording_mode, wave32, wave64;
     VkInstance instance;
     VkDevice device;
     VkQueue queue;
@@ -40,7 +40,7 @@ struct Compute {
     VkCommandBuffer cmd, decode_cmd, prompt_cmd, extra[EXTRA_COMMANDS];
     VkQueryPool timers;
     float timestamp_ns;
-    uint32_t timed_dispatches;
+    uint32_t timed_dispatches, verifier_counts[EXTRA_COMMANDS + 2];
     char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
 };
 
@@ -76,7 +76,7 @@ void citron_workspace_masks(Compute *c, uint32_t private_mask, uint32_t shared_m
     c->shared_mask = shared_mask;
 }
 
-static int add_pipeline(Compute *c, const uint32_t *code, size_t length, uint32_t count, const uint32_t *values, int wave32) {
+static int add_pipeline(Compute *c, const uint32_t *code, size_t length, uint32_t count, const uint32_t *values, uint32_t subgroup_size) {
     if (c->pipeline_count == sizeof(c->pipelines)/sizeof(c->pipelines[0]) || count > 2) return VK_ERROR_TOO_MANY_OBJECTS;
     VkSpecializationMapEntry entries[4] = {{0,0,4},{1,4,4}};
     uint32_t data[4] = {0};
@@ -94,10 +94,10 @@ static int add_pipeline(Compute *c, const uint32_t *code, size_t length, uint32_
     if (rc != VK_SUCCESS) return rc;
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo wave = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
-        .requiredSubgroupSize = 32};
+        .requiredSubgroupSize = subgroup_size};
     VkComputePipelineCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
         .layout = c->layout, .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-        .pNext = wave32 && c->wave32 ? &wave : NULL, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = shader, .pName = "main", .pSpecializationInfo = count ? &spec : NULL}};
+        .pNext = subgroup_size ? &wave : NULL, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = shader, .pName = "main", .pSpecializationInfo = count ? &spec : NULL}};
     rc = vkCreateComputePipelines(c->device, VK_NULL_HANDLE, 1, &pi, NULL, &c->pipelines[c->pipeline_count]);
     vkDestroyShaderModule(c->device, shader, NULL);
     if (rc == VK_SUCCESS) ++c->pipeline_count;
@@ -109,12 +109,17 @@ int citron_add_variant(Compute *c, const uint32_t *code, size_t length, uint32_t
 }
 
 int citron_add_wave32_variant(Compute *c, const uint32_t *code, size_t length, uint32_t count, const uint32_t *values) {
-    return add_pipeline(c, code, length, count, values, 1);
+    return add_pipeline(c, code, length, count, values, c->wave32 ? 32 : 0);
+}
+
+int citron_add_wave64_variant(Compute *c, const uint32_t *code, size_t length, uint32_t count, const uint32_t *values) {
+    if (!c->wave64) return VK_ERROR_FEATURE_NOT_PRESENT;
+    return add_pipeline(c, code, length, count, values, 64);
 }
 
 int citron_add_matrix_kernel(Compute *c, const uint32_t *code, size_t length, int single_wave) {
     uint32_t size = c->wave32 ? 32 : 64;
-    return add_pipeline(c, code, length, single_wave ? 1 : 0, &size, 1);
+    return citron_add_wave32_variant(c, code, length, single_wave ? 1 : 0, &size);
 }
 
 int citron_add_kernel(Compute *c, const uint32_t *code, size_t length) {
@@ -172,14 +177,15 @@ static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu
             for (uint32_t i = 0; i < count; ++i) {
                 if (index >= 0 && i != (uint32_t)index) continue;
                 vkGetPhysicalDeviceProperties(devices[i], props);
-                if (props->vendorID == 0x1002 && strstr(props->deviceName, "7900 XTX")) {
+                if (props->vendorID == 0x1002 &&
+                    (strstr(props->deviceName, "7900 XTX") || strstr(props->deviceName, "Radeon 890M"))) {
                     *gpu = devices[i];
                     free(devices);
                     return VK_SUCCESS;
                 }
                 if (index >= 0) {
                     snprintf(error, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128,
-                             "Vulkan GPU %d is %s. Citron requires a Radeon RX 7900 XTX.", index, props->deviceName);
+                             "Vulkan GPU %d is %s. Citron requires a Radeon RX 7900 XTX or Radeon 890M.", index, props->deviceName);
                 }
             }
         }
@@ -190,9 +196,26 @@ static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu
         if (index >= 0)
             snprintf(error, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128, "Vulkan GPU index %d was not found", index);
         else
-            strcpy(error, "No Radeon RX 7900 XTX is visible to Vulkan");
+            strcpy(error, "No Radeon RX 7900 XTX or Radeon 890M is visible to Vulkan");
     }
     return VK_ERROR_INITIALIZATION_FAILED;
+}
+
+static VkResult create_instance(VkInstance *out) {
+    VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3};
+    VkInstanceCreateInfo instance = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
+    return vkCreateInstance(&instance, NULL, out);
+}
+
+/* Graph shapes must be chosen before allocating the compute device. */
+int citron_probe_gpu(int index, VkPhysicalDeviceProperties *props, char *error) {
+    VkInstance instance;
+    VkResult rc = create_instance(&instance);
+    if (rc != VK_SUCCESS) return rc;
+    VkPhysicalDevice gpu;
+    rc = select_gpu(instance, index, &gpu, props, error);
+    vkDestroyInstance(instance, NULL);
+    return rc;
 }
 
 int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length, Compute *parent, int gpu_index, char device_error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128], int profile_decode, uint32_t host_table_bytes, uint32_t shared_buffers, uint32_t workspace_bytes) {
@@ -211,6 +234,7 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
         c->gpu = gpu = parent->gpu;
         c->device = parent->device;
         c->wave32 = parent->wave32;
+        c->wave64 = parent->wave64;
         c->queue = parent->queue;
         family = parent->family;
         timestamps = parent->timestamp_ns > 0;
@@ -218,9 +242,7 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
         memcpy(c->name, parent->name, sizeof(c->name));
     } else {
         c->owns_device = 1;
-        VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3};
-        VkInstanceCreateInfo instance = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
-        CHECK(vkCreateInstance(&instance, NULL, &c->instance));
+        CHECK(create_instance(&c->instance));
         CHECK(select_gpu(c->instance, gpu_index, &gpu, &props, device_error));
         c->gpu = gpu;
         uint32_t n = 0;
@@ -247,6 +269,7 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
         vkGetPhysicalDeviceProperties2(gpu, &props2);
         c->wave32 = v13.subgroupSizeControl && subgroup.minSubgroupSize <= 32 && subgroup.maxSubgroupSize >= 32 &&
                     (subgroup.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT);
+        c->wave64 = c->wave32 && subgroup.maxSubgroupSize >= 64;
         v13 = (VkPhysicalDeviceVulkan13Features){.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
             .shaderIntegerDotProduct = VK_TRUE, .subgroupSizeControl = c->wave32};
         VkPhysicalDeviceCooperativeMatrixFeaturesKHR matrix = {
@@ -336,7 +359,8 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
     CHECK(vkBeginCommandBuffer(c->cmd, &begin));
     c->profile_mode = getenv("CITRON_PROFILE_PROMPT") ? 1 : 0;
     const char *width = getenv("CITRON_PROFILE_VERIFY_WIDTH");
-    if (width) {
+    if (width && strcmp(width, "all") == 0) c->profile_mode = -1;
+    else if (width) {
         // Match Qwen4VerifierGraph::WIDTH_MODES for the recorded windows.
         static const uint8_t modes[] = {2,16,3,17,18,19,4};
         if (width[0] < '2' || width[0] > '8' || width[1]) { rc = VK_ERROR_INITIALIZATION_FAILED; goto fail; }
@@ -374,15 +398,24 @@ void citron_dispatch(Compute *c, const uint32_t params[4], uint32_t groups) {
     barrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 }
 
+static int profile_schedule(const Compute *c) {
+    int mode = c->recording_mode;
+    if (c->profile_mode != -1) return c->profile_mode == mode;
+    return (mode >= 2 && mode <= 4) || (mode >= 16 && mode <= 19);
+}
+
 static void record_grid(Compute *c, uint32_t kernel, const uint32_t params[16], uint32_t groups, uint32_t batch, uint32_t depth, int join) {
-    int timed = c->profile_mode == c->recording_mode && c->timers && c->timed_dispatches < MAX_TIMESTAMPS / 2;
+    int timed = c->timers && profile_schedule(c) && c->timed_dispatches < MAX_TIMESTAMPS / 2;
     if (timed) vkCmdWriteTimestamp(c->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c->timers, 2*c->timed_dispatches);
     vkCmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipelines[kernel]);
     vkCmdBindDescriptorSets(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->layout, 0, 1, &c->set, 0, NULL);
     vkCmdPushConstants(c->cmd, c->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 64, params);
     vkCmdDispatch(c->cmd, groups, batch, depth);
     if (join) barrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-    if (timed) vkCmdWriteTimestamp(c->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->timers, 2*c->timed_dispatches++ + 1);
+    if (timed) {
+        vkCmdWriteTimestamp(c->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->timers, 2*c->timed_dispatches++ + 1);
+        if (c->profile_mode == -1) c->verifier_counts[c->recording_mode] = c->timed_dispatches;
+    }
 }
 
 void citron_record_grid(Compute *c, uint32_t kernel, const uint32_t params[16], uint32_t groups, uint32_t batch, uint32_t depth) {
@@ -695,8 +728,10 @@ int citron_begin_extra(Compute *c, unsigned slot) {
     c->recording_mode = (int)slot + 2;
     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     rc = vkBeginCommandBuffer(c->cmd, &begin);
-    if (rc == VK_SUCCESS && c->profile_mode == c->recording_mode && c->timers)
+    if (rc == VK_SUCCESS && profile_schedule(c) && c->timers) {
+        c->timed_dispatches = 0;
         vkCmdResetQueryPool(c->cmd, c->timers, 0, MAX_TIMESTAMPS);
+    }
     return rc;
 }
 
@@ -724,6 +759,8 @@ static int run_sequence(Compute **groups, uint32_t count, const uint32_t *steps,
             VkCommandBuffer cmd = mode >= 2 ? c->extra[mode-2] :
                                   mode == 1 ? c->prompt_cmd : (c->decode_cmd ? c->decode_cmd : c->cmd);
             if (!cmd) return VK_ERROR_INITIALIZATION_FAILED;
+            // All widths reuse the same query pool, with different numbers of dispatches.
+            if (c->profile_mode == -1) c->timed_dispatches = c->verifier_counts[mode];
             cmds[total++] = cmd;
         }
     }

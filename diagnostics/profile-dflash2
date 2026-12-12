@@ -1,0 +1,154 @@
+#!/usr/bin/env ruby
+# Profile the real greedy decoder, not synthetic independent draft blocks.
+require 'optparse'
+require 'json'
+require 'digest'
+require_relative '../lib/citron/prompt_cache'
+
+module TraceRounds
+  class << self
+    attr_accessor :rows, :replay
+    def now = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond)
+
+    def summary(result)
+      return 'GPU replay matched' if result[:replay]
+      ms = result.fetch(:decode_ms)
+      proposed = rows.sum { |r| r[:width]-1 }
+      accepted = rows.sum { |r| r[:accepted] }
+      draft = rows.sum { |r| r[:draft_ms] }
+      verify = rows.sum { |r| r[:verify_ms] }
+      format('%.2f tok/s, %.2f emitted/round, accepted %d/%d, draft %.1f%%, verify %.1f%%',
+             result[:tokens_s],(result[:output]-1).fdiv(rows.size),accepted,proposed,100*draft/ms,100*verify/ms)
+    end
+  end
+
+  module Draft
+    def propose(*)
+      start = TraceRounds.now
+      proposals = super
+      TraceRounds.rows.last[:draft_ms] = TraceRounds.now - start
+      proposals
+    end
+
+    def accept(*)
+      start = TraceRounds.now
+      result = super
+      TraceRounds.rows.last[:accept_ms] = TraceRounds.now - start
+      result
+    end
+  end
+
+  module Target
+    def verify(ids, **)
+      start = TraceRounds.now
+      result = super
+      row = TraceRounds.rows.last
+      row[:verify_ms] = TraceRounds.now - start
+      row[:block] = ids.dup
+      if TraceRounds.replay && ids.size > 1
+        row[:gpu_ms] = verification_times(ids.size)
+        raise 'missing GPU timestamps' if row[:gpu_ms].empty?
+      end
+      result
+    end
+  end
+
+  module Window
+    def choose(confidences, cutoff)
+      i = TraceRounds.rows.size
+      # If a divergent generation needs extra rounds, finish it before
+      # discarding this sample so the next prompt uses the same graph.
+      expected = TraceRounds.replay&.[](i)
+      count = expected ? expected[:width]-1 : super
+      TraceRounds.rows << {width: count+1, cutoff_width: 1+(confidences.index { |p| p<cutoff } || confidences.size),
+                           confidences: confidences.dup}
+      count
+    end
+
+    def observe(good, seconds)
+      row = TraceRounds.rows.last
+      row[:accepted] = good
+      row[:round_ms] = seconds*1000
+      # Replay has a fixed schedule; never train on timestamp readback latency.
+      super unless TraceRounds.replay
+    end
+  end
+end
+Citron::DFlash2.singleton_class.prepend(TraceRounds::Draft)
+Citron::Qwen4Verifier.prepend(TraceRounds::Target)
+Citron::DFlash2::AdaptiveWindow.prepend(TraceRounds::Window)
+
+$stdout.sync = true
+capacity, limit, repeats, gpu = 65_536, 256, 3, false
+parser = OptionParser.new do |o|
+  o.banner = "Usage: #{$0} [options] MODEL.gguf DRAFT.gguf PROMPT.txt [...] > trace.jsonl"
+  o.on('--context-size N',Integer) { |n| capacity=n }
+  o.on('--max-output-tokens N',Integer) { |n| limit=n }
+  o.on('--repeats N',Integer) { |n| repeats=n }
+  o.on('--gpu-replay','Replay first run per prompt with verifier timestamps') { gpu=true }
+end
+parser.parse!
+abort parser.to_s unless ARGV.size>=3 && repeats.positive? && limit>1
+path,draft,*files=ARGV
+model=Citron::GGUF.new(path)
+Citron::Generation.validate_model(model,capacity)
+sampling=Citron::Sampling.new(reasoning:'off',temperature:0,presence_penalty:0,repetition_penalty:1,draft:draft)
+vocab=Citron::Vocab.open(path)
+begin
+  inputs=files.map do |file|
+    ids=Citron::Vocab.tokens(vocab,sampling.format_prompt(File.binread(file)))
+    abort "#{file}: insufficient room for a full draft block" if ids.size+limit+8>capacity
+    [file,ids]
+  end
+  references=[]
+  ENV.delete('CITRON_PROFILE')
+  ENV.delete('CITRON_PROFILE_PROMPT')
+  ENV.delete('CITRON_PROFILE_DRAFT')
+  mismatches = 0
+  [false,true].first(gpu ? 2 : 1).each do |replay|
+    ENV['CITRON_PROFILE_VERIFY_WIDTH'] = replay ? 'all' : nil
+    cache=Citron::PromptCache.new(model,vocab,capacity,draft:draft,sessions:1)
+    begin
+      inputs.each_with_index do |(file,ids),index|
+        (replay ? 1 : repeats).times do |i|
+          TraceRounds.rows=[]
+          TraceRounds.replay=replay ? references.fetch(index)[:rows] : nil
+          output=[]
+          first=last=nil
+          cache.generate(ids,limit,sampling:sampling,seed:42,reuse:true) do |token|
+            last=TraceRounds.now
+            first ||= last
+            output << token
+          end
+          rows=TraceRounds.rows
+          abort "#{file}: no decoding rounds" if rows.empty? || output.size<2
+          digest=Digest::SHA256.hexdigest(output.pack('L<*'))
+          if replay
+            expected=TraceRounds.replay
+            mismatch=(0...[rows.size,expected.size].max).find do |j|
+              rows[j]&.values_at(:block,:accepted) != expected[j]&.values_at(:block,:accepted)
+            end
+            if mismatch || digest!=references[index][:digest]
+              warn "#{file}: discarding divergent replay at #{mismatch ? "round #{mismatch+1}" : 'output digest'}"
+              mismatches += 1
+              next
+            end
+          end
+          references[index] ||= {rows:rows,digest:digest}
+          result={file:file,run:i+1,input:ids.size,output:output.size,sha256:digest,replay:replay,rows:rows}
+          unless replay
+            result[:decode_ms]=last-first
+            result[:tokens_s]=(output.size-1)*1000/(last-first)
+          end
+          puts JSON.generate(result.merge(rows:rows.map { |r| r.except(:block) }))
+          warn "#{file} #{TraceRounds.summary(result)}: #{rows.size} rounds"
+        end
+      end
+    ensure
+      cache.close
+    end
+  end
+  abort "#{mismatches} divergent GPU replay(s) excluded" if mismatches.positive?
+ensure
+  Citron::Vocab.close(vocab)
+end

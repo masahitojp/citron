@@ -223,7 +223,8 @@ module Citron
         raise "unsupported draft tensor #{name}: #{t.dims} #{t.type}" unless t.dims==dims && formats.include?(t.type)
       end
       core = %w[Q8_0]
-      check.call('token_embd.weight',[2048,@vocab],%w[BF16 Q5_K Q6_K Q8_0 F16 F32])
+      # MappedRows decodes the target's IQ4_NL embeddings on the host (UD-Q4_K_XL).
+      check.call('token_embd.weight',[2048,@vocab],%w[BF16 IQ4_NL Q5_K Q6_K Q8_0 F16 F32])
       check.call('fc.weight',[10240,2048],core)
       check.call('output.weight',[2048,@vocab],MATRIX_FORMAT.keys)
       %w[enc.output_norm output_norm].each { |name| check.call(name+'.weight',[2048],%w[F32]) }

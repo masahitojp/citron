@@ -2,7 +2,10 @@
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_integer_dot_product : require
 #extension GL_KHR_shader_subgroup_clustered : require
-layout(local_size_x=128) in;
+#ifndef EXPERT_GROUP_SIZE
+#define EXPERT_GROUP_SIZE 128
+#endif
+layout(local_size_x=EXPERT_GROUP_SIZE) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(constant_id=0) const uint first_format=1;
 layout(constant_id=1) const uint second_format=0;
@@ -33,7 +36,7 @@ void main() {
     [[unroll]] for(uint t=0;t<TOKEN_TILE;t++) jobs[t]=w[offset+t];
     if(jobs[0]==0xffffffffu) return;
     uint expert_id=w[p.ids+jobs[0]];
-    row=(128/width)*gl_WorkGroupID.x+gl_LocalInvocationID.x/width;
+    row=(EXPERT_GROUP_SIZE/width)*gl_WorkGroupID.x+gl_LocalInvocationID.x/width;
 #elif defined(EXPERT_PAIRS)
     uint rank=gl_WorkGroupID.z*gl_NumWorkGroups.y+gl_WorkGroupID.y;
     job=w[p.order+rank];

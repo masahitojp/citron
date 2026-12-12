@@ -96,11 +96,12 @@ module Citron
         end
         unless @prompt_kernels.empty?
           binaries = {}
-          @prompt_kernels.each do |(k,formats),id|
+          @prompt_kernels.each do |(k,formats,_,wave64),id|
             set_masks&.call(id)
             code = binaries[k] ||= File.binread(shader_path(k))
             status = if formats
-                       Compute.public_send(variant_loader(k),ctx,code,code.bytesize,2,formats.pack('L2'))
+                       loader = wave64 ? :add_wave64_variant : variant_loader(k)
+                       Compute.public_send(loader,ctx,code,code.bytesize,2,formats.pack('L2'))
                      elsif %w[prompt_attention qwen4_delta_wave qwen4_scores_matrix qwen4_small_wmma qwen4_hc_wmma qwen4_dense_wmma qwen4_sparse_matrix qwen4_sparse_gated qwen4_iq4_matrix_prompt qwen4_q8_matrix_prompt].include?(k)
                        Compute.add_matrix_kernel(ctx, code, code.bytesize, 0)
                      else

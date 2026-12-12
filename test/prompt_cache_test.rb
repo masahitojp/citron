@@ -40,7 +40,9 @@ class PromptCacheTest < Minitest::Test
   def with_cache(sessions: 4, ram_mib: 8192)
     cache = Citron::PromptCache.new(nil,nil,32768,sessions:sessions,ram_mib:ram_mib)
     open = ->(*, **, &ready) { ready.call(Target.new) }
-    Citron::Qwen4Verifier.stub(:open, open) { yield cache }
+    Citron::Compute.stub(:probe_gpu, 'AMD Radeon 890M') do
+      Citron::Qwen4Verifier.stub(:open, open) { yield cache }
+    end
   ensure
     cache.close
   end
@@ -48,6 +50,51 @@ class PromptCacheTest < Minitest::Test
   def warm(cache, ids, key=nil, reuse:true)
     cache.generate(ids,0,sampling:@sampling,seed:1,reuse:reuse,key:key)
     cache.cached_tokens
+  end
+
+  def test_fast_server_tails_keep_reference_prefill_schedules
+    old = ENV.delete('CITRON_FAST_TTFT')
+    seen = []
+    open = lambda do |*, batch:, prompt_tokens:, fast_tail:, **, &ready|
+      seen << [fast_tail,Citron::Qwen4PromptGraph.tail_modes(batch,prompt_tokens)]
+      ready.call(Target.new)
+    end
+    Citron::Compute.stub(:probe_gpu, 'AMD Radeon 890M') do
+      Citron::Qwen4Verifier.stub(:open,open) do
+        [nil,'1','1'].zip([482,482,4096]).each do |setting,length|
+          ENV['CITRON_FAST_TTFT'] = setting
+          cache = Citron::PromptCache.new(nil,nil,65536)
+          warm(cache,Array.new(length,1))
+          cache.close
+        end
+      end
+    end
+    assert_equal [false,[[128,20],[32,14]]],seen.first
+    assert_equal [true,seen.first.last],seen[1]
+    assert_equal [true,[[128,20],[32,14],[31,21]]],seen[2]
+  ensure
+    ENV['CITRON_FAST_TTFT'] = old
+  end
+
+  def test_fast_prefill_uses_only_real_rows_and_commits_each_verifier_block
+    v = Citron::Qwen4Verifier.allocate
+    v.instance_variable_set(:@active,[[Struct.new(:tail_modes).new([[32,14]])]])
+    v.instance_variable_set(:@capacity,256)
+    v.instance_variable_set(:@batch,256)
+    v.instance_variable_set(:@position,0)
+    v.instance_variable_set(:@fast_tail,true)
+    calls=[]
+    v.define_singleton_method(:forward) do |ids,mode,head|
+      calls << [ids.size,mode,head,@deferred_restore]
+      @deferred_restore = nil
+      @position += ids.size
+    end
+    spans=[]
+    v.prefill((0...55).to_a) { |pos,n| spans << [pos,n] }
+    assert_equal [[0,32],[32,8],[40,8],[48,7]],spans
+    v.prefill([55])
+    assert_equal [[32,14,false,nil],[8,4,false,nil],[8,4,false,24],[7,19,false,24],[1,0,false,13]],calls
+    assert_nil v.instance_variable_get(:@deferred_restore)
   end
 
   def test_four_sessions_restore_exact_rows_and_evict_the_least_recently_used
@@ -69,6 +116,48 @@ class PromptCacheTest < Minitest::Test
       assert_equal 8192,warm(cache,edit)
       assert_equal edit.size-1,warm(cache,edit)
       assert_equal 0,warm(cache,edit,reuse:false)
+    end
+  end
+
+  def test_suffix_edits_reuse_the_last_full_prefix_without_crossing_a_branch
+    with_cache do |cache|
+      ids = (0...4096).to_a
+      assert_equal 0, warm(cache,ids)
+      edit = ids.dup
+      edit[4000] = -1
+      assert_equal 3840, warm(cache,edit)
+      assert_equal 4095, warm(cache,edit)
+      assert_equal 3840, warm(cache,ids)
+      edit[3700] = -2
+      assert_equal 0, warm(cache,edit)
+    end
+  end
+
+  def test_suffix_checkpoint_preserves_regular_checkpoints_and_respects_budget
+    ids = (0...12_288).to_a
+    with_cache do |cache|
+      warm(cache,ids)
+      edit = ids.dup
+      edit[12_200] = -1
+      assert_equal 12_032, warm(cache,edit)
+      edit[11_000] = -2
+      assert_equal 8192, warm(cache,edit)
+    end
+    with_cache(ram_mib:0) do |cache|
+      warm(cache,ids)
+      ids[12_200] = -1
+      assert_equal 0, warm(cache,ids)
+    end
+  end
+
+  def test_suffix_checkpoint_survives_parking_but_stays_with_its_session
+    with_cache do |cache|
+      ids = (0...4096).to_a
+      warm(cache,ids,'A')
+      assert_equal 0, warm(cache,ids,'B')
+      ids[4000] = -1
+      assert_equal 3840, warm(cache,ids,'A')
+      assert_equal 0, warm(cache,ids,'A',reuse:false)
     end
   end
 

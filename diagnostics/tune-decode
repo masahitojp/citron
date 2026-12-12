@@ -1,0 +1,116 @@
+#!/usr/bin/env ruby
+# Replay real token blocks with identical accepted prefixes for every policy.
+require 'optparse'
+require 'tempfile'
+require_relative '../lib/citron/qwen4_verifier'
+
+$stdout.sync = true
+output = Citron::VulkanTuning::DECODE_PATH
+gpu = nil
+samples = 9
+parser = OptionParser.new do |o|
+  o.banner = "Usage: #{$0} [options] MODEL.gguf PROMPT.txt"
+  o.on('--gpu INDEX',Integer) { |v| gpu = v }
+  o.on('--samples N',Integer,'Measured blocks per width (5..31, default 9)') { |v| samples = v }
+  o.on('--output FILE') { |v| output = v }
+end
+parser.parse!
+abort parser.to_s unless ARGV.size == 2 && samples.between?(5,31)
+path,prompt = ARGV
+model = Citron::GGUF.new(path)
+signature = Citron::VulkanTuning.signature(model,gpu,decode:true)
+abort 'Expected a Radeon 890M and Qwen4 checkpoint' unless signature['gpu'].include?('Radeon 890M') && model.metadata['general.architecture']=='qwen4exp'
+vocab = Citron::Vocab.open(path)
+begin
+  ids = Citron::Vocab.tokens(vocab,File.binread(prompt))
+ensure
+  Citron::Vocab.close(vocab)
+end
+widths = (2..8).to_a
+required = 256 + widths.sum*(samples+1) + widths.size
+abort "Need at least #{required} tokens, got #{ids.size}" if ids.size < required
+ENV.delete('CITRON_PROFILE_PROMPT')
+ENV.delete('CITRON_VERIFY_WAVE32')
+puts "#{signature['gpu']}: #{samples} samples per width, excluding warmup"
+
+def median(xs)
+  sorted = xs.sort
+  (sorted[(xs.size-1)/2] + sorted[xs.size/2])/2.0
+end
+
+def replay(model,gpu,ids,widths,samples,choices,profile:)
+  ENV['CITRON_PROFILE_VERIFY_WIDTH'] = profile ? 'all' : nil
+  timings = Hash.new { |h,k| h[k]=[] }
+  digest = Digest::SHA256.new
+  Citron::Qwen4Verifier.open(model,8192,gpu_index:gpu,batch:32,tuning:nil,decode_tuning:choices) do |v|
+    v.prefill(ids.first(256))
+    (0..samples).each do |iteration|
+      widths.rotate(iteration).each do |width|
+        block = ids.slice(v.position,width)
+        start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        rows = v.verify(block,minimum_keep:1)
+        elapsed = 1000*(Process.clock_gettime(Process::CLOCK_MONOTONIC)-start)
+        digest.update(rows.join)
+        if iteration.positive?
+          if profile
+            v.verification_times(width).each do |key,ms|
+              timings[key] << ms if key.start_with?('projection:','gate:')
+            end
+          else
+            timings[width] << elapsed
+          end
+        end
+        # Include a partial commit and check the complete vocabulary on the
+        # next scalar step. All policies consume exactly the same token IDs.
+        v.commit(iteration == samples ? width/2 : width)
+        if iteration == samples
+          v.step(ids.fetch(v.position))
+          digest.update(v.audit_logits)
+        end
+      end
+    end
+  end
+  abort 'Incomplete timing data' if timings.empty? || timings.values.any? { |xs| xs.size != samples || xs.any? { |x| !x.finite? || x <= 0 } }
+  [timings.transform_values { |xs| median(xs) },digest.hexdigest]
+end
+
+variants = Citron::VulkanTuning::DECODE_VARIANTS
+times = {}
+reference = nil
+variants.values.flatten.uniq.each do |variant|
+  puts "Profiling #{variant}..."
+  choices = Hash.new { |_,key| variants.fetch(key.split(':').first).include?(variant) ? variant : 'default' }
+  ms,digest = replay(model,gpu,ids,widths,samples,choices,profile:true)
+  reference ||= digest
+  if digest != reference
+    warn "Rejected #{variant}: verification rows or full logits differ"
+    next
+  end
+  times[variant] = ms.select { |key,_| choices[key] == variant }
+  puts "  #{times[variant].size} shapes, matched reference"
+end
+choices = Citron::VulkanTuning.select(times,variants:variants).reject { |_,v| v == 'default' }
+puts "Candidates: #{choices.values.tally}"
+abort 'No faster candidates; table unchanged' if choices.empty?
+# GPU timestamp intervals overlap. Accept a table only on uninstrumented,
+# whole-verification timings, not a sum of shader-level estimates.
+wall = {}
+{'default'=>nil,'tuned'=>choices}.each do |label,config|
+  puts "Checking #{label} without GPU timestamps..."
+  ms,digest = replay(model,gpu,ids,widths,samples,config,profile:false)
+  abort "#{label}: output differs; table unchanged" unless digest == reference
+  wall[label] = ms
+  puts "  median ms by width: #{ms.sort.to_h.transform_values { |v| v.round(3) }}"
+end
+base = wall['default'].values.sum
+tuned = wall['tuned'].values.sum
+puts format('Equal-width verification time: %.3f -> %.3f ms (%+.2f%%)',base,tuned,100*(tuned/base-1))
+abort 'No overall improvement; table unchanged' unless tuned < base
+result = {'signature'=>signature,'choices'=>choices,'samples'=>samples,'median_gpu_ms'=>times,
+          'verification_ms'=>wall,'reference_sha256'=>reference}
+Tempfile.create(['decode','.json'],File.dirname(output)) do |file|
+  file.puts JSON.pretty_generate(result)
+  file.close
+  File.rename(file.path,output)
+end
+puts "Saved #{output}"

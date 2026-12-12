@@ -142,6 +142,28 @@ static VALUE r_workspace_masks(VALUE self, VALUE ctx, VALUE private_mask, VALUE 
     return Qnil;
 }
 
+static void probe_gpu(VALUE gpu_index, VkPhysicalDeviceProperties *props) {
+    int index = NIL_P(gpu_index) ? -1 : NUM2INT(gpu_index);
+    if (!NIL_P(gpu_index) && index < 0) rb_raise(rb_eArgError, "GPU index must be nonnegative");
+    char error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128] = {0};
+    int status = citron_probe_gpu(index, props, error);
+    if (*error) rb_raise(rb_eArgError, "%s", error);
+    if (status) rb_raise(rb_eRuntimeError, "Vulkan returned %d", status);
+}
+
+static VALUE r_probe_gpu(VALUE self, VALUE gpu_index) {
+    VkPhysicalDeviceProperties props;
+    probe_gpu(gpu_index, &props);
+    return rb_str_new_cstr(props.deviceName);
+}
+
+static VALUE r_tuning_device(VALUE self, VALUE gpu_index) {
+    VkPhysicalDeviceProperties props;
+    probe_gpu(gpu_index, &props);
+    return rb_ary_new_from_args(4, rb_str_new_cstr(props.deviceName), UINT2NUM(props.deviceID),
+                               UINT2NUM(props.driverVersion), rb_str_new((const char *)props.pipelineCacheUUID, VK_UUID_SIZE));
+}
+
 static VALUE r_device_name(VALUE self, VALUE ctx) {
     return rb_str_new_cstr(citron_device_name(gpu(ctx)));
 }
@@ -221,6 +243,12 @@ static VALUE r_add_wave32_variant(VALUE self, VALUE ctx, VALUE shader, VALUE len
         NUM2UINT(count) ? citron_buffer_input(values, sizeof(uint32_t) * NUM2UINT(count)) : NULL));
 }
 
+static VALUE r_add_wave64_variant(VALUE self, VALUE ctx, VALUE shader, VALUE length, VALUE count, VALUE values) {
+    return INT2NUM(citron_add_wave64_variant(gpu(ctx),
+        citron_buffer_input(shader, NUM2SIZET(length)), NUM2SIZET(length), NUM2UINT(count),
+        NUM2UINT(count) ? citron_buffer_input(values, sizeof(uint32_t) * NUM2UINT(count)) : NULL));
+}
+
 static VALUE r_dispatch(VALUE self, VALUE ctx, VALUE params, VALUE groups) {
     citron_dispatch(gpu(ctx), citron_buffer_input(params, 16), NUM2UINT(groups));
     return Qnil;
@@ -292,6 +320,8 @@ void citron_init_compute(VALUE citron) {
     rb_define_singleton_method(mod, "run_chain", run_chain, 3);
     rb_define_singleton_method(mod, "run_target", run_target, 6);
     rb_define_singleton_method(mod, "workspace_masks", r_workspace_masks, 3);
+    rb_define_singleton_method(mod, "probe_gpu", r_probe_gpu, 1);
+    rb_define_singleton_method(mod, "tuning_device", r_tuning_device, 1);
     rb_define_singleton_method(mod, "device_name", r_device_name, 1);
     rb_define_singleton_method(mod, "host_table_offset", r_host_table_offset, 1);
     rb_define_singleton_method(mod, "upload_region", r_upload_region, 3);
@@ -309,6 +339,7 @@ void citron_init_compute(VALUE citron) {
     rb_define_singleton_method(mod, "add_matrix_kernel", r_add_matrix_kernel, 4);
     rb_define_singleton_method(mod, "add_variant", r_add_variant, 5);
     rb_define_singleton_method(mod, "add_wave32_variant", r_add_wave32_variant, 5);
+    rb_define_singleton_method(mod, "add_wave64_variant", r_add_wave64_variant, 5);
     rb_define_singleton_method(mod, "dispatch", r_dispatch, 3);
     rb_define_singleton_method(mod, "record", r_record, 4);
     rb_define_singleton_method(mod, "record_grid", r_record_grid, 6);
