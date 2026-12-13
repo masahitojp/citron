@@ -30,6 +30,15 @@ void pool_index_key_rows() {
     uint pos=w[p.d], slot=pos%4;
     for(uint s=0;s<4;s++) {
         uint back=(pos-s)&3u, src=back<=token ? p.a-back*p.i : p.b+s*128;
+#ifdef TREE_FORK
+        // Siblings must not both finish the same four-key pool. The caller
+        // uses a linear schedule at that boundary.
+        uint side=side_start();
+        if(token>=side && back>token-side) {
+            uint depth=fork_depth();
+            src=back<=depth+token-side ? p.a-(side-depth+back)*p.i : p.b+s*128;
+        }
+#endif
         for(uint i=lane;i<128;i+=64) w[p.m+s*128+i]=w[src+i];
     }
     if(slot!=3) return;
@@ -324,10 +333,17 @@ void segment_experts() {
 // One workgroup quantizes both blocks of a pair, so each scale word has one writer.
 void cache_write_pair() {
 #ifdef PROMPT
+#ifndef TREE_FORK
     if(token>0 && w[p.c]==w[p.c-1]) return;
 #endif
+#endif
     uint source=p.a+row*64, pair=row%4;
+#ifdef TREE_FORK
+    // The alternate has its sibling's RoPE position but a private KV row.
+    uint head=p.b+((w[schedule.positions]+token)*(p.d/8)+row/4)*Q8_HEAD_WORDS;
+#else
     uint head=p.b+(w[p.c]*(p.d/8)+row/4)*Q8_HEAD_WORDS;
+#endif
     scratch[lane]=abs(readf(source+lane));
     barrier();
     for(uint s=16;s>0;s/=2) {
@@ -475,6 +491,12 @@ void qwen4_op() {
         for(uint c=lane;c<p.e;c+=64) put(p.d+row*p.e+c,gate*readf(p.c+c));
     } else if(p.op==28 && idx<p.g) {
         uint hist=p.e+idx*9;
+#ifdef TREE_FORK
+        if(token==side_start()) {
+            uint parent=parameters[schedule.start+fork_depth()-1].m;
+            for(uint j=0;j<9;j++) w[hist+j]=w[parent+idx*9+j];
+        }
+#endif
         vec2 w0=unpackHalf2x16(w[p.d+2*idx]), w1=unpackHalf2x16(w[p.d+2*idx+1]);
         float cur=readf(p.c+idx);
         float conv=dot(w0,vec2(readf(hist),readf(hist+3)))+dot(w1,vec2(readf(hist+6),cur));

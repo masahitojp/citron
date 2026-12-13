@@ -9,7 +9,14 @@ layout(binding = 0, std430) buffer Arena { uint w[]; };
 #ifdef PROMPT
 struct TokenParams { uint op, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o; };
 layout(binding=0,std430) readonly buffer Parameters { TokenParams parameters[]; };
+#ifdef TREE_FORK
+layout(push_constant) uniform Schedule { uint start, serial_tokens, positions, side; } schedule;
+#include "qwen4_fork.glsl"
+uint side_start() { return fork_start(schedule.positions,schedule.side); }
+uint fork_depth() { return w[schedule.positions+side_start()]-w[schedule.positions]; }
+#else
 layout(push_constant) uniform Schedule { uint start, serial_tokens; } schedule;
+#endif
 uint token;
 #ifdef STRIDED
 TokenParams p;
@@ -375,5 +382,7 @@ void execute_token() {
     }
 }
 
+#ifndef TREE_FORK
 #define CHECK_PROMPT_POSITION
+#endif
 #include "token_dispatch.glsl"

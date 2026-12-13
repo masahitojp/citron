@@ -13,6 +13,9 @@ layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform Params {
     uint q,k,v,partial,last,dim,kvheads,repeat_heads,splits,selection,
          q_stride,partial_stride,selection_stride,split;
+#ifdef TREE_FORK
+    uint positions,side;
+#endif
 } p;
 #include "qwen4_kv.glsl"
 // Query (prescaled) per channel: heads 0-3 and 4-7. Per step: the softmax
@@ -21,6 +24,19 @@ shared vec4 query[256][2];
 shared vec4 scores[16][2], rescale[2];
 
 float cached(uint base,uint at) { return cache_value(base+(at/256)*Q8_HEAD_WORDS,at%256); }
+
+#ifdef TREE_FORK
+#include "qwen4_fork.glsl"
+uint physical(uint selection,uint at,uint token,uint last) {
+    uint index=w[selection+at/4]*4+at%4;
+    // The entire alternate suffix lies in the incomplete, unranked tail.
+    uint side=fork_start(p.positions,p.side);
+    if(token>=side && last-at<=token-side) index=w[p.positions]+token-(last-at);
+    return index;
+}
+#else
+#define physical(selection,at,token,last) (w[selection+at/4]*4+at%4)
+#endif
 
 void main() {
     uint token=gl_WorkGroupID.y, kvhead=gl_WorkGroupID.z, split=gl_WorkGroupID.x;
@@ -47,11 +63,11 @@ void main() {
         float values[16];
         [[unroll]] for(uint i=0;i<16;i++) {
             uint at=first+i;
-            values[i]=i<count ? cached(p.v,((w[selection+at/4]*4+at%4)*p.kvheads+kvhead)*p.dim+lane) : 0;
+            values[i]=i<count ? cached(p.v,(physical(selection,at,token,last)*p.kvheads+kvhead)*p.dim+lane) : 0;
         }
         vec4 da=vec4(0),db=vec4(0);
         if(pos<stop) {
-            uint base=((w[selection+pos/4]*4+pos%4)*p.kvheads+kvhead)*p.dim;
+            uint base=(physical(selection,pos,token,last)*p.kvheads+kvhead)*p.dim;
             [[unroll]] for(uint j=0;j<16;j++) {
                 uint i=lane%16+16*j;
                 float key=cached(p.k,base+i);

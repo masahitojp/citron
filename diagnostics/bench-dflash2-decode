@@ -5,15 +5,21 @@ require_relative '../lib/citron/prompt_cache'
 # Measure after the first token. Reuse the same prompt state between repeats,
 # but rebuild the verifier when switching subgroup policy.
 $stdout.sync = true
-capacity, limit, repeats = 131_072, 256, 3
+capacity, limit, repeats = nil, 256, 3
 compare_cost = compare_table = compare_reuse = compare_mix = false
-presence = nil
+presence = adapter = nil
+passes = 1
 comparisons = []
 # Read the decoder's counters outside the timed section.
 module RoundCounts
   attr_reader :last_counts
   def decode(*args)
-    super.tap { |result| @last_counts = result.values_at(0,2,3) << (args.last&.branch&.uses || 0) }
+    super.tap do |result|
+      window = args.last
+      @last_counts = result.values_at(0,2,3) + [window&.branch&.uses.to_i,window&.history&.bypasses.to_i,
+                                                 window&.forks.to_i,window&.side_hits.to_i,
+                                                 window&.extended_forks.to_i,window&.extra_hits.to_i]
+    end
   end
 end
 Citron::DFlash2.singleton_class.prepend(RoundCounts)
@@ -27,6 +33,11 @@ parser = OptionParser.new do |o|
   o.on('--cost', 'Compare the legacy 890M cost profile against default') { comparisons << '890m' }
   o.on('--adaptive', 'Compare calibrated 890M windows against default') { comparisons << '890m-v2' }
   o.on('--branch', 'Compare deferred branches on the calibrated profile') { comparisons << 'branch' }
+  o.on('--tree', 'Compare four-row GPU forks on v2 (requires zero penalties)') { comparisons << 'tree' }
+  o.on('--multi-tree', 'Compare linear, one-token and multi-token alternatives') { comparisons << 'multi' }
+  o.on('--dynamic-tree', 'Compare linear, fixed and variable GPU forks on v2') { comparisons << 'dynamic' }
+  o.on('--loop2 FILE', 'Load the dual-coda adapter and benchmark two passes') { |file| adapter=Citron::DualCoda.new(file); passes=2 }
+  o.on('--bypass', 'Compare exact suffix draft bypass on v2') { comparisons << 'bypass' }
   o.on('--variable', 'Compare variable lookup with fixed four-token lookup on v2') { comparisons << 'variable' }
   o.on('--presence-penalty N', Float) { |n| presence = n }
   o.on('--decode-table', 'Compare the current verifier tuning table against Wave32') { compare_table = true }
@@ -37,7 +48,9 @@ abort 'Requires short-width reuse' if compare_mix && ENV['CITRON_SHORT_REUSE']==
 # Keep the mixer unchanged when isolating the short-width MoE kernels.
 ENV['CITRON_MIX_REUSE'] = '0' if compare_reuse
 compare_cost = comparisons.first
-feature = %w[branch variable].include?(compare_cost)
+feature = %w[branch variable bypass tree dynamic multi].include?(compare_cost)
+capacity ||= adapter ? 65_536 : 131_072
+abort 'Loop 2 requires context <=65536' if adapter && capacity>65_536
 if feature
   abort 'Requires short-width reuse' if ENV['CITRON_SHORT_REUSE']=='0'
   ENV['CITRON_DFLASH2_COST'] = '890m-v2'
@@ -62,6 +75,11 @@ label = if compare_mix then 'mix_reuse'
         else 'wave32'
         end
 sampling = Citron::Sampling.new(reasoning:'off',temperature:0,draft:draft,presence_penalty:presence)
+tree = %w[tree dynamic multi].include?(label)
+if tree
+  abort 'Use --presence-penalty 0 and disable deferred branches' if sampling.penalties? || ENV['CITRON_DFLASH2_BRANCH']=='1'
+  ENV['CITRON_DFLASH2_TREE']='1'
+end
 vocab = Citron::Vocab.open(path)
 begin
   inputs = prompts.to_h do |file|
@@ -80,27 +98,34 @@ begin
     elsif wave
       ENV['CITRON_VERIFY_WAVE32'] = wave
     end
-    cache = Citron::PromptCache.new(model,vocab,capacity,draft:draft,sessions:1)
+    cache = Citron::PromptCache.new(model,vocab,capacity,draft:draft,sessions:1,looped:adapter)
     begin
       inputs.each do |file,ids|
         results = Hash.new { |h,k| h[k] = [] }
-        totals = Hash.new { |h,k| h[k] = [0,0,0,0] }
-        modes = if feature then %w[off on]
+        totals = Hash.new { |h,k| h[k] = Array.new(9,0) }
+        # Bind with both schedules recorded before toggling the per-request policy.
+        cache.generate(ids,1,sampling:sampling,seed:42,reuse:true,loop_passes:passes) { |_| } if tree
+        modes = if label=='multi' then %w[off dynamic multi]
+                elsif label=='dynamic' then %w[off fixed dynamic]
+                elsif feature then %w[off on]
                 elsif compare_cost then ['default',compare_cost]
                 else [wave]
                 end
         abort "#{file}: variable lookup requires >=1024 prompt tokens" if label=='variable' && ids.size<1024
         repeats.times do |i|
-          modes.reverse! if i.positive?
+          if i.positive?
+            modes.size==3 ? modes.rotate! : modes.reverse!
+          end
           modes.each do |mode|
             case label
-            when 'branch' then ENV['CITRON_DFLASH2_BRANCH'] = mode=='on' ? '1' : '0'
+            when 'dynamic','multi' then ENV['CITRON_DFLASH2_TREE'] = {'off'=>'0','fixed'=>'1'}.fetch(mode,mode)
+            when 'branch','bypass','tree' then ENV["CITRON_DFLASH2_#{label.upcase}"] = mode=='on' ? '1' : '0'
             when 'variable' then ENV['CITRON_DFLASH2_LOOKUP'] = mode=='on' ? 'variable' : '1'
             when 'cost' then ENV['CITRON_DFLASH2_COST'] = mode
             end
             output = []
             first = last = nil
-            cache.generate(ids,limit,sampling:sampling,seed:42,reuse:true) do |id|
+            cache.generate(ids,limit,sampling:sampling,seed:42,reuse:true,loop_passes:passes) do |id|
               last = Process.clock_gettime(Process::CLOCK_MONOTONIC)
               first ||= last
               output << id
@@ -115,10 +140,10 @@ begin
         results.each do |mode,rates|
           sorted = rates.sort
           median = (sorted[(repeats-1)/2] + sorted[repeats/2])/2
-          rounds,proposed,accepted,branches = totals[mode]
-          puts '%s %s=%s input=%d output=%d median=%.2f tok/s runs=%s rounds=%d accepted=%d/%d (%.1f%%) branches=%d' %
+          rounds,proposed,accepted,branches,bypasses,forks,hits,extended,extra = totals[mode]
+          puts '%s %s=%s input=%d output=%d median=%.2f tok/s runs=%s rounds=%d accepted=%d/%d (%.1f%%) branches=%d bypasses=%d forks=%d side_hits=%d passes=%d extended=%d extra_hits=%d' %
             [file,label,mode,ids.size,reference[file].size,median,rates.map { |r| r.round(2) }.join(','),
-             rounds,accepted,proposed,100.0*accepted/[1,proposed].max,branches]
+             rounds,accepted,proposed,100.0*accepted/[1,proposed].max,branches,bypasses,forks,hits,passes,extended,extra]
         end
       end
     ensure

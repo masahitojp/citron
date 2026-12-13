@@ -39,6 +39,14 @@ module TraceRounds
   end
 
   module Target
+    def verify_fork(ids,depth,side_rows=1)
+      start = TraceRounds.now
+      rows,side = super
+      TraceRounds.rows.last.merge!(verify_ms:TraceRounds.now-start, block:ids.dup,
+                                   width:ids.size, fork:true, depth:depth, side_rows:side_rows, side_hit:side)
+      [rows,side]
+    end
+
     def verify(ids, **)
       start = TraceRounds.now
       result = super
@@ -62,6 +70,14 @@ module TraceRounds
   end
 
   module Window
+    def continuation(anchor)
+      span = super
+      if span
+        TraceRounds.rows << {width: span.size+1, cutoff_width: nil, confidences: [], bypass: true}
+      end
+      span
+    end
+
     def choose(confidences, cutoff)
       i = TraceRounds.rows.size
       # If a divergent generation needs extra rounds, finish it before
@@ -97,6 +113,7 @@ parser = OptionParser.new do |o|
   o.on('--moe','Capture expert reuse and compact weight bytes on GPU replay (890M)') { moe=gpu=true }
 end
 parser.parse!
+abort 'GPU replay does not timestamp fork schedules; unset CITRON_DFLASH2_TREE' if gpu && %w[1 dynamic multi].include?(ENV['CITRON_DFLASH2_TREE'])
 abort parser.to_s unless ARGV.size>=3 && repeats.positive? && limit>1
 path,draft,*files=ARGV
 model=Citron::GGUF.new(path)

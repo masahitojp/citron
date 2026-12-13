@@ -1,0 +1,17 @@
+#version 460
+// Compact the selected side row over its sibling. KV uses absolute offsets;
+// recurrent inputs, prefix snapshots and draft taps use block-relative rows.
+layout(local_size_x=64) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params { uint pos,base,stride,side,absolute; } p;
+#include "qwen4_fork.glsl"
+void main() {
+    uint i=gl_GlobalInvocationID.x;
+    if(i>=p.stride) return;
+    uint side=fork_start(p.pos,p.side);
+    uint depth=w[p.pos+side]-w[p.pos];
+    uint base=p.base+(p.absolute!=0 ? w[p.pos]*p.stride : 0);
+    // One invocation owns each column. Copy forwards for overlapping ranges.
+    for(uint j=0;j<=p.side-side;j++)
+        w[base+(depth+j)*p.stride+i]=w[base+(side+j)*p.stride+i];
+}

@@ -1,5 +1,6 @@
 require_relative 'qwen4_verifier'
 require_relative 'draft_graph'
+require_relative 'dflash2_history'
 
 module Citron
   module DFlash2
@@ -114,11 +115,15 @@ module Citron
       # Including drafting, widths 2 and 3 now benefit from expert reuse.
       # The top-16 draft distribution overestimates low-confidence hits.
       REUSE_COST_890M = [1.0,1.09,1.20,1.30,1.40,1.50,1.60,1.65].freeze
-      attr_reader :shortened, :lengthened, :lookup, :branch
+      attr_reader :shortened, :lengthened, :lookup, :branch, :history, :side_path, :forks, :side_hits, :fork_depth, :dynamic_tree,
+                  :extended_forks, :extra_hits
+
+      def sibling = @side_path&.first
 
       def initialize(device: nil, width: 8, batch: nil, prompt: nil)
         profile = ENV['CITRON_DFLASH2_COST'] if width == 8 && device&.include?('Radeon 890M')
         @calibrated = profile == '890m-v2' && (!batch || batch < 1024) && ENV['CITRON_SHORT_REUSE'] != '0'
+        @history = DraftHistory.new(prompt) if @calibrated && prompt && ENV['CITRON_DFLASH2_BYPASS'] == '1'
         @branch = DeferredBranch.new if @calibrated && ENV['CITRON_DFLASH2_BRANCH'] == '1'
         lookup = ENV['CITRON_DFLASH2_LOOKUP']
         if @calibrated && %w[1 variable].include?(lookup) && prompt && prompt.size >= 1024
@@ -132,6 +137,96 @@ module Citron
         @seen = Array.new(8,0.0)
         @cost = Array.new(8)
         @rounds = @shortened = @lengthened = 0
+      end
+
+      def enable_tree
+        @tree = @calibrated && !@branch
+        @multi = @tree && ENV['CITRON_DFLASH2_TREE']=='multi'
+        @dynamic_tree = @multi || (@tree && ENV['CITRON_DFLASH2_TREE']=='dynamic')
+        @forks = @side_hits = @extended_forks = @extra_hits = 0
+      end
+
+      # Replace a short linear forecast by [root, A, A1, B]. The runner-up
+      # probability is measured before any prompt lookup bias.
+      def fork_width(raw,pos,count,first)
+        return count unless @tree && count.between?(1,3) && Qwen4Fork.available?(pos)
+        logits = raw.unpack('e16',offset:64)
+        best = logits.index(logits.max)
+        second = (0...16).max_by { |i| i==best ? -Float::INFINITY : logits[i] }
+        ids = raw.unpack('e16')
+        return count unless ids[best].to_i == first && ids[second].to_i != first
+        return count unless 1.0/logits.sum { |v| Math.exp(v-logits[second]) } > 0.07
+        select_fork(2,1,ids[second].to_i)
+      end
+
+      # Walk the alternate predecessor's transitions, not the main path's.
+      # Conditional survival discounts every subsequent speculative token.
+      def extensions(raw,depth,predecessor,limit)
+        survival = 1.0
+        (limit-1).times do |j|
+          offset = (depth+j)*1088
+          logits = raw.unpack('e16',offset:offset+64*(1+predecessor))
+          predecessor = logits.index(logits.max)
+          survival *= DFlash2.greedy_confidence(logits)**1.3
+          yield raw.unpack1('e',offset:offset+4*predecessor).to_i,survival
+        end
+      end
+
+      # Keep the best reachable alternate at each length as the main path
+      # grows. Both paths share the same eight physical verification rows.
+      def dynamic_width(pos,confidences,alternates,count,raw=nil)
+        survival = expected = 1.0
+        best = {}
+        best_rate = 1.0/cost(0)
+        plan = nil
+        confidences.each_with_index do |p,i|
+          if i<6 && Qwen4Fork.available?(pos,i+1)
+            id,prob,index = alternates[i]
+            reach = survival*prob
+            path = [id]
+            gain = reach
+            best[1] = [gain,i+1,path] if gain > (best[1]&.first || 0)
+            if @multi && reach.positive?
+              limit = [3-(pos+i+1)%4,6-i].min
+              extensions(raw,i+1,index,limit) do |token,chance|
+                path = path+[token]
+                gain += reach*chance
+                best[path.size] = [gain,i+1,path] if gain > (best[path.size]&.first || 0)
+              end
+            end
+          end
+          bin = bucket(p)
+          survival *= (@hits[bin]+6*p**1.3)/(@seen[bin]+6)
+          expected += survival
+          linear = expected/cost(i+1)
+          if linear >= best_rate
+            best_rate = linear
+            plan = nil
+          end
+          best.each do |length,(gain,depth,path)|
+            next if i+1+length > 7
+            rate = (expected+1.15*gain)/cost(i+1+length)
+            if rate > best_rate
+              best_rate = rate
+              plan = [i+1,depth,path]
+            end
+          end
+        end
+        plan ? select_fork(*plan) : count
+      end
+
+      def select_fork(length,depth,path)
+        @selected = nil # tree latency and hits are not linear observations
+        @fork_depth,@side_path = depth,Array(path)
+        @extended_forks += 1 if @side_path.size>1
+        @forks += 1
+        length
+      end
+
+      def finish_fork(side,accepted=nil)
+        @side_hits += 1 if side
+        @extra_hits += accepted-@fork_depth if side && accepted
+        @fork_depth = @side_path = nil
       end
 
       def choose(confidences,cutoff)
@@ -155,7 +250,15 @@ module Citron
         count
       end
 
+      def continuation(anchor)
+        span = @history.continuation(anchor)
+        @selected = nil if span
+        span
+      end
+
       def observe(accepted,seconds)
+        # A copied span pays no forecast cost and carries no lattice scores.
+        return unless @selected
         n = @selected.size
         unit = seconds/@relative_cost.fetch(n)
         @unit = @unit ? 0.9*@unit+0.1*unit : unit
@@ -179,6 +282,7 @@ module Citron
 
     def self.decode(v, handle, vocab, anchor, limit, capacity, width, sampling, rng, draft_rng, confidence, adaptive)
       rounds = emitted = proposed = accepted = 0
+      adaptive.enable_tree if adaptive && %w[1 dynamic multi].include?(ENV['CITRON_DFLASH2_TREE']) && v.fork_enabled?
       elapsed = Hash.new(0.0)
       emit = lambda do |id|
         break false if Vocab.eog?(vocab,id)
@@ -203,19 +307,31 @@ module Citron
         elapsed[:inject_and_draft] += Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
         t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         block = [anchor]+proposals.map(&:first)
-        rows = v.verify(block,minimum_keep:1)
+        if (path = adaptive&.side_path)
+          depth = adaptive.fork_depth
+          rows,side = v.verify_fork(block+path,depth,path.size)
+          proposed += proposals.size+path.size
+          if side
+            block = block.first(depth)+path
+            proposals = proposals.first(depth-1)+path.map { |id| [id,{id=>1.0}] }
+          end
+        else
+          rows = v.verify(block,minimum_keep:1)
+          proposed += proposals.size
+        end
         good,next_id,sampling = DFlash2.accept(proposals,rows,sampling,rng)
+        adaptive.finish_fork(side,good) if path
         elapsed[:verify] += Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
         t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         v.commit(1+good,defer:true)
         handle.inject(pos,1+good,defer:true)
         adaptive&.lookup&.commit(block,1+good)
+        adaptive&.history&.commit(block,1+good)
         adaptive&.branch&.commit(block,1+good,next_id)
         elapsed[:commit] += Process.clock_gettime(Process::CLOCK_MONOTONIC)-t
         adaptive.observe(good,Process.clock_gettime(Process::CLOCK_MONOTONIC)-round_start) if adaptive
         rounds += 1
         accepted += good
-        proposed += proposals.size
         proposals.first(good).each { |id,_| live=emit.call(id); break unless live }
         anchor = next_id
         live=emit.call(anchor) if live
@@ -245,6 +361,9 @@ module Citron
         # Do that here before verification overwrites the target buffers.
         handle.flush_injection
         width -= 1
+      elsif adaptive&.history && width == 8 && sampling.greedy_throughout? && (span = adaptive.continuation(anchor))
+        handle.flush_injection
+        return span.map { |id| [id,{id=>1.0}] }
       else
         raw = handle.lattice(pos,anchor)
         branch.forecast = raw if branch
@@ -252,6 +371,7 @@ module Citron
       predecessor = 0
       proposals = []
       confidences = [] if adaptive
+      alternates = [] if width==8 && !branch && adaptive&.dynamic_tree
       lookup = adaptive&.lookup
       history = lookup&.start(anchor)
       (width-1).times do |i|
@@ -271,10 +391,21 @@ module Citron
         id = Sampling.draw(q,rng)
         history << id if history
         predecessor = ids.index(id)
+        if alternates && i<6
+          second = (0...16).max_by { |j| j==predecessor ? -Float::INFINITY : logits[j] }
+          alternates << [ids[second],confidence*Math.exp(logits[second]-logits[predecessor]),second]
+        end
         proposals << [id,q]
         sampling = sampling.after_token(id)
       end
-      adaptive ? proposals.first(adaptive.choose(confidences,min_confidence)) : proposals
+      return proposals unless adaptive
+      count = adaptive.choose(confidences,min_confidence)
+      if alternates
+        count = adaptive.dynamic_width(pos,confidences,alternates,count,raw)
+      elsif width==8 && !branch
+        count = adaptive.fork_width(raw,pos,count,proposals.first.first)
+      end
+      proposals.first(count)
     end
 
     # Return accepted draft tokens plus one correction (or bonus) drawn from

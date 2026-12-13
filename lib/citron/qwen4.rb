@@ -1146,8 +1146,19 @@ module Citron
       [@main.gather_packed(packed,@copies),@shard.gather_packed(rows)]
     end
 
-    def write_inputs(active,ids)
-      packed,rows = ple_rows(ids)
+    def write_inputs(active,ids,fork: nil,side_rows: 1)
+      if fork
+        # The alternate path inherits just the common prefix.
+        prior = checkpoint
+        packed,rows = ple_rows(ids[0...-side_rows])
+        restore(prior)
+        ids.first(fork).each { |id| advance_history(id) }
+        last,side = ple_rows(ids.last(side_rows))
+        packed << last
+        rows << side
+      else
+        packed,rows = ple_rows(ids)
+      end
       graph,_,arena = active.first
       # A decode window can touch sixteen unrelated PLE rows per token.
       prefetch = ids.size <= 8

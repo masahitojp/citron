@@ -1,0 +1,102 @@
+#!/usr/bin/env ruby
+# Every vocabulary distribution and both commit paths against scalar decode.
+require 'digest'
+require 'optparse'
+require_relative '../lib/citron/prompt_cache'
+include Citron
+module AuditForkHead
+  def extra_transfer_ranges
+    super.map { |addr,n| [addr,addr==@raw_logits ? n*8 : n] }
+  end
+
+  def record_aux_outputs(ctx,width)
+    super
+    Compute.output(ctx,@raw_logits*4,width*@vocab_size*4) if @raw_logits && width<=8
+  end
+end
+Qwen4VerifierGraph.prepend(AuditForkHead)
+$stdout.sync = true
+adapter = nil
+partial = false
+parser = OptionParser.new do |o|
+  o.banner = "Usage: #{$0} [--loop2 FILE] [--partial] MODEL.gguf PROMPT.txt [...]"
+  o.on('--partial', 'Check partial commits of extended alternate paths only') { partial = true }
+  o.on('--loop2 FILE') { |path| adapter = DualCoda.new(path) }
+end
+parser.parse!
+abort parser.to_s if ARGV.size<2
+ENV['CITRON_DFLASH2_TREE']='dynamic'
+path = ARGV.shift
+vocab = Vocab.open(path)
+lt = Compute::Lifetime.new
+begin
+  model = GGUF.new(path)
+  Qwen4Verifier.open(model,8192,lifetime:lt,candidates:1,batch:256,looped:adapter,device_features:true,prompt_tokens: :resident_890m) do |v|
+    abort 'fork not available' unless v.fork_enabled?
+    graph,_,arena = v.instance_variable_get(:@active).last
+    read = ->(i) { Digest::SHA256.digest(arena[(graph.raw_logits+i*graph.vocab_size)*4,graph.vocab_size*4]) }
+    (adapter ? [1,2] : [1]).each do |passes|
+      v.select_loop(passes) if adapter
+      ARGV.each do |file|
+        ids = Vocab.tokens(vocab,Sampling.new(reasoning:'off').format_prompt(File.binread(file)))
+        abort 'expected 16..8100 tokens' unless ids.size.between?(16,8100)
+        # Exercise the universal coda phase transition in the rejected branch.
+        marker = DualCodaEmbedding::THINK_END
+        ids = ids.map { |id| id==marker ? 33 : id } if adapter
+        v.rewind(0,nil)
+        v.prefill(ids)
+        base = v.snapshot
+        Qwen4Fork::WIDTHS.each do |width|
+          checked = 0
+          shapes = (1..3).flat_map { |n| (1...width-n).map { |d| [n,d] } }
+          shapes.each do |n,depth|
+            main = width-n
+            # nil selects the main path. On alternate hits commit exactly
+            # the specified number of rows beyond the common prefix.
+            keeps = partial ? (1...n).to_a : [nil,n]
+            keeps.each do |retained|
+              side = !retained.nil?
+              v.rewind(ids.size,base)
+              v.step(ids.first) until Qwen4Fork.available?(v.position,depth,n)
+              pos = v.position
+              snap = v.snapshot
+              block = ids.rotate(width*depth).first(width)
+              refs = []
+              depth.times do |i|
+                top = v.step(block[i]).unpack1('L')
+                refs << read.call(0)
+                block[i+1] = top
+              end
+              top = block[depth]
+              block[main] = top
+              block[side ? depth : main] = top==marker ? 33 : marker
+              (depth...main).each { |i| v.step(block[i]); refs << read.call(0) }
+              v.rewind(pos,snap)
+              block.first(depth).each { |id| v.step(id) }
+              block.last(n).each { |id| v.step(id); refs << read.call(0) }
+              v.rewind(pos,snap)
+              rows,hit = v.verify_fork(block,depth,n)
+              where = "loop=#{passes} width=#{width} depth=#{depth} side=#{side} length=#{n}"
+              abort "wrong path #{where}" unless hit==side && rows.size==(side ? depth+n : main)
+              width.times { |j| abort "wrong logits #{where} row #{j}" unless refs[j]==read.call(j) }
+              keep = side ? depth+retained : (depth.odd? ? main : depth)
+              v.commit(keep,defer:true)
+              v.step(ids.last)
+              result = read.call(0)
+              v.rewind(pos,snap)
+              (side ? block.first(depth)+block.slice(main,retained) : block.first(keep)).each { |id| v.step(id) }
+              v.step(ids.last)
+              abort "wrong restore #{where}" unless result==read.call(0)
+              checked += 1
+            end
+          end
+          next if checked.zero?
+          puts "#{file} loop=#{passes} width=#{width}: #{width*checked} fork rows and #{checked} post-commit distributions matched"
+        end
+      end
+    end
+  end
+ensure
+  lt.close
+  Vocab.close(vocab)
+end

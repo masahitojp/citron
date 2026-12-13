@@ -1,8 +1,11 @@
 require_relative 'qwen4_prompt_graph'
+require_relative 'qwen4_fork'
 
 module Citron
   # All widths share a single set of weights, KV caches and recurrent state.
   class Qwen4VerifierGraph < Qwen4PromptGraph
+    include Qwen4Fork
+    attr_reader :fork_enabled
     WIDTH_MODES = {1=>0, 2=>2, 3=>16, 4=>3, 5=>17, 6=>18, 7=>19, 8=>4}.freeze
     SAVE = 5
     RESTORE = 6
@@ -17,7 +20,8 @@ module Citron
       batch < 1024 && ENV['CITRON_SHORT_REUSE'] != '0' && Compute.probe_gpu(gpu_index).include?('Radeon 890M')
     end
 
-    def initialize(*args, taps: [], device_features: false, decode_tuning: nil, short_reuse: false, **kwargs)
+    def initialize(*args, taps: [], device_features: false, decode_tuning: nil, short_reuse: false, fork_enabled: false, **kwargs)
+      @fork_enabled = fork_enabled
       @short_reuse = short_reuse
       @mix_reuse = short_reuse && ENV['CITRON_MIX_REUSE'] != '0'
       @decode_tuning = decode_tuning
@@ -26,6 +30,7 @@ module Citron
       @device_features = device_features
       @tap_layers = taps
       super(*args, **kwargs)
+      build_fork if @fork_enabled
       @copies = @zero.map { |src,words| [src,reserve(words),words] }
     end
 
@@ -223,6 +228,7 @@ module Citron
 
     def record_extra_schedules(ctx, previous, readback)
       super
+      record_fork(ctx,previous,readback) if @fork_enabled
       @verify.each do |width,(_,_,dispatches)|
         mode = WIDTH_MODES.fetch(width)
         if (replay = ENV['CITRON_REPLAY'])
@@ -294,8 +300,11 @@ module Citron
       else
         decode_tuning = VulkanTuning.load_decode(model,gpu_index,batch) if decode_tuning == :auto
         options[:short_reuse] = Qwen4VerifierGraph.short_reuse?(gpu_index,batch)
-        groups = Qwen4VerifierGraph.groups(model,0...layers,capacity,batch,taps:taps,looped:looped,device_features:device_features,decode_tuning:decode_tuning,**options)
-        groups << Qwen4VerifierGraph.new(model,[],capacity,batch:8,logits:true,langfix:langfix,candidates:candidates,sampling:sampling,decode_tuning:decode_tuning)
+        fork = %w[1 dynamic multi].include?(ENV['CITRON_DFLASH2_TREE']) && options[:short_reuse] && device_features &&
+               batch==256 && prompt_tokens==:resident_890m && (!looped || looped.is_a?(DualCoda)) && !langfix && !split_ffn &&
+               candidates==1 && !sampling&.penalties? && Qwen4::ATTENTION_SPLIT==32
+        groups = Qwen4VerifierGraph.groups(model,0...layers,capacity,batch,taps:taps,looped:looped,device_features:device_features,decode_tuning:decode_tuning,fork_enabled:fork,**options)
+        groups << Qwen4VerifierGraph.new(model,[],capacity,batch:8,logits:true,langfix:langfix,candidates:candidates,sampling:sampling,decode_tuning:decode_tuning,fork_enabled:fork)
       end
       embedding = (looped.is_a?(DualCoda) ? DualCodaEmbedding : Qwen4Embedding).new(model)
       lifetime&.defer { embedding.close }
@@ -447,6 +456,33 @@ module Citron
       forward(ids,mode,true,checkpoint:minimum_keep.zero?)
     end
 
+    def fork_enabled? = @active.first.first.fork_enabled
+
+    # Keep only the path selected by the greedy root distribution. Compact
+    # before returning so that the normal commit/injection order is unchanged.
+    def verify_fork(ids,depth,side_rows=1)
+      raise 'pending verification' if @pending
+      width = ids.size
+      main = width-side_rows
+      unless fork_enabled? && Qwen4Fork::WIDTHS.cover?(width) && depth.between?(1,main-1) &&
+             Qwen4Fork.available?(@position,depth,side_rows) && ids[depth]!=ids[main]
+        raise ArgumentError, 'invalid fork'
+      end
+      raise RangeError, 'verification exceeds context' if @position+width > @capacity
+      @pending = [@position,@embedding.checkpoint,ids.first(main),1]
+      offset = width-Qwen4Fork::WIDTHS.begin
+      rows = forward(ids,Qwen4Fork::VERIFY+offset,true,fork:depth,side_rows:side_rows)
+      suffix = rows.pop(side_rows)
+      side = rows[depth-1].unpack1('L') == ids[main] &&
+             (1...depth).all? { |i| rows[i-1].unpack1('L') == ids[i] }
+      if side
+        Compute.check(Compute.run_chain(@chain,@active.size-1,Qwen4Fork::COMPACT+offset))
+        @pending[2] = ids.first(depth)+ids.last(side_rows)
+        rows = rows.first(depth)+suffix
+      end
+      [rows,side]
+    end
+
     def commit(count, defer: false)
       raise 'no pending verification' unless @pending
       pos, history, ids, minimum_keep = @pending
@@ -490,10 +526,16 @@ module Citron
       @deferred_restore = nil
     end
 
-    def forward(ids,mode,head,checkpoint:false)
+    def forward(ids,mode,head,checkpoint:false,fork:nil,side_rows:1)
       raise RangeError, 'input exceeds context' if @position+ids.size > @capacity
-      @embedding.write_inputs(@active,ids)
-      positions = (@position...@position+ids.size).to_a.pack('L<*')
+      if fork
+        @embedding.write_inputs(@active,ids,fork:fork,side_rows:side_rows)
+        positions = ((@position...@position+ids.size-side_rows).to_a +
+                     (@position+fork...@position+fork+side_rows).to_a).pack('L<*')
+      else
+        @embedding.write_inputs(@active,ids)
+        positions = (@position...@position+ids.size).to_a.pack('L<*')
+      end
       @active.each do |g,_,arena|
         next if !head && g==@active.last.first
         arena[g.position*4,positions.bytesize] = positions

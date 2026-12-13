@@ -2,10 +2,16 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_control_flow_attributes : require
 layout(binding=0,std430) buffer Arena { uint w[]; };
+#ifdef TREE_FORK
+#include "qwen4_fork.glsl"
+#endif
 #if defined(VERIFY_ROWS) || defined(COMMIT)
 layout(local_size_x=64) in;
 layout(push_constant) uniform Params {
     uint input_at, coefficients, state, result, key_heads, value_heads, rows;
+#ifdef TREE_FORK
+    uint positions;
+#endif
 } p;
 #else
 layout(local_size_x=128) in;
@@ -33,7 +39,18 @@ void main() {
     vec4 s0=read_columns(state),s1=read_columns(state+32);
     vec4 s2=read_columns(state+64),s3=read_columns(state+96);
 #if defined(VERIFY_ROWS) || defined(COMMIT)
+#ifdef TREE_FORK
+    // Keep the common parent in registers. Commit still uses the original
+    // linear kernel on the selected, compacted path.
+    uint side=fork_start(p.positions,p.rows-1);
+    uint depth=w[p.positions+side]-w[p.positions];
+    vec4 a0,a1,a2,a3;
+#endif
     for(uint t=0;t<p.rows;t++) {
+#ifdef TREE_FORK
+        if(t==depth) { a0=s0; a1=s1; a2=s2; a3=s3; }
+        if(t==side) { s0=a0; s1=a1; s2=a2; s3=a3; }
+#endif
         uint base=p.input_at+t*128*(2*p.key_heads+p.value_heads);
         uint result=p.result+t*128*p.value_heads;
 #else

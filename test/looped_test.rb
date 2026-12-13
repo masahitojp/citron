@@ -42,6 +42,30 @@ class LoopedTest < Minitest::Test
     assert_equal [[3,1],nil],embedding.checkpoint
   end
 
+  def test_dual_coda_fork_inherits_only_the_common_thinking_phase
+    embedding = Citron::DualCodaEmbedding.allocate
+    embedding.instance_variable_set(:@history,[1,2])
+    before = embedding.checkpoint
+    # Keep the real flag writer and PLE history handling; omit GPU transfers.
+    gather = Object.new
+    gather.define_singleton_method(:gather_packed) { |*args,**opts| nil }
+    embedding.instance_variable_set(:@main,gather)
+    embedding.define_singleton_method(:ple_rows) { |ids| [ids.pack('V*'),+''] }
+    arena = "\0"*20
+    active = [[Struct.new(:dual_flags,:ple_input).new(0,nil),nil,arena]]
+    marker = Citron::DualCodaEmbedding::THINK_END
+    [[10,11,marker,13,14],[10,marker,12,13,14],[10,11,12,13,marker]].zip(
+      [[0,0,1,1,0],[0,1,1,1,1],[0,0,0,0,1]]
+    ).each do |ids,expected|
+      embedding.restore(before)
+      embedding.write_inputs(active,ids,fork:2)
+      assert_equal expected,arena.unpack('V*')
+    end
+    embedding.bypass = true
+    embedding.write_inputs(active,[10,11,marker,13,14],fork:2)
+    assert_equal [2]*5,arena.unpack('V*')
+  end
+
   def test_rejects_other_adapter_formats
     assert_raises(ArgumentError) { Citron::DualCoda.new(__FILE__) }
   end

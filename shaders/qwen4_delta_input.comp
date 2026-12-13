@@ -11,7 +11,12 @@
 layout(local_size_x=256) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform Params {
-    uint qkvz,filter_weights,history,conv,saved,rows,alpha,beta,dt_bias,ssm_a,coefficients,kh,vh,eps,qkvz_stride,saved_stride;
+    uint qkvz,filter_weights,history,conv,saved,rows,alpha,beta,dt_bias,ssm_a,coefficients,kh,vh,eps,qkvz_stride;
+#ifdef TREE_FORK
+    uint positions;
+#else
+    uint saved_stride;
+#endif
 } p;
 // Per-row strides of conv, alpha/beta and coefficients follow from the
 // layout: conv rows are 128*(2kh+vh) channels, coefficient rows 4*vh.
@@ -34,12 +39,23 @@ void main() {
     float f0=readf(filter_at),f1=readf(filter_at+1),f2=readf(filter_at+2),f3=readf(filter_at+3);
     float h0=readf(hist),h1=readf(hist+1),h2=readf(hist+2);
     for(uint r=0;r<p.rows;r++) {
+#ifdef TREE_FORK
+        if(r>0 && w[p.positions+r]<=w[p.positions+r-1]) {
+            uint parent=w[p.positions+r]-w[p.positions]-1;
+            uint src=p.saved+parent*channels*3+3*idx;
+            h0=readf(src); h1=readf(src+1); h2=readf(src+2);
+        }
+#endif
         float x=readf(p.qkvz+r*p.qkvz_stride+idx);
         float val=x*f3;
         val+=h0*f0; val+=h1*f1; val+=h2*f2;
         h0=h1; h1=h2; h2=x;
         // History after each row, for commit of any accepted prefix.
+#ifdef TREE_FORK
+        uint s=p.saved+r*channels*3+3*idx;
+#else
         uint s=p.saved+r*p.saved_stride+3*idx;
+#endif
         w[s]=floatBitsToUint(h0); w[s+1]=floatBitsToUint(h1); w[s+2]=floatBitsToUint(h2);
         float y=silu(val);
         w[p.conv+r*channels+idx]=floatBitsToUint(y);

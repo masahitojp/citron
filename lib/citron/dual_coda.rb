@@ -55,11 +55,18 @@ module Citron
       super
     end
 
-    def write_inputs(active,ids)
-      flags = ids.map do |id|
-        @closed = true if id == THINK_END
-        bypass ? 2 : (@closed ? 1 : 0)
+    def write_inputs(active,ids,fork: nil,side_rows: 1)
+      closed = @closed
+      parent = nil
+      flags = ids.each_with_index.map do |id,i|
+        parent = closed if i == fork
+        closed = parent if fork && i == ids.size-side_rows
+        closed = true if id == THINK_END
+        bypass ? 2 : (closed ? 1 : 0)
       end.pack('V*')
+      # On a fork the PLE writer restores the parent via checkpoint. The
+      # verifier will advance the phase only along the committed path.
+      @closed = closed unless fork
       active.each do |g,_,arena|
         next unless g.respond_to?(:dual_flags) && g.dual_flags
         arena[g.dual_flags*4,flags.bytesize] = flags

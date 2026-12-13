@@ -256,6 +256,20 @@ build/qwen4_delta_input.spv: shaders/qwen4_delta_input.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
 build/qwen4_ssm_gate_q8.spv: shaders/qwen4_ssm_gate_q8.comp shaders/wave_sum64.glsl | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
+# Variable-width fork. Only recorded for the opt-in 890M verifier.
+build/qwen4_fork_decode.spv build/qwen4_fork_tiles.spv build/qwen4_fork_delta.spv build/qwen4_fork_kv.spv: shaders/qwen4_fork.glsl
+all: build/qwen4_fork_decode.spv build/qwen4_fork_tiles.spv build/qwen4_fork_input.spv build/qwen4_fork_delta.spv build/qwen4_fork_kv.spv
+build/qwen4_fork_decode.spv: shaders/decode.comp shaders/qwen4_ops.glsl shaders/qwen4_pool.glsl shaders/qwen4_kv.glsl shaders/private_words.glsl shaders/wave_sum64.glsl shaders/token_dispatch.glsl | build
+	glslc --target-env=vulkan1.3 -DTREE_FORK -DQWEN4 -DPROMPT -O $< -o $@
+build/qwen4_fork_tiles.spv: shaders/qwen4_sparse_tiles.comp shaders/qwen4_kv.glsl shaders/private_words.glsl | build
+	glslc --target-env=vulkan1.3 -DTREE_FORK -O $< -o $@
+build/qwen4_fork_input.spv: shaders/qwen4_delta_input.comp shaders/qwen4_delta_math.glsl | build
+	glslc --target-env=vulkan1.3 -DTREE_FORK -O $< -o $@
+build/qwen4_fork_delta.spv: shaders/qwen4_delta_scalar.comp | build
+	glslc --target-env=vulkan1.3 -DTREE_FORK -DVERIFY_ROWS -O $< -o $@
+build/qwen4_fork_kv.spv: shaders/qwen4_fork_kv.comp | build
+	glslc --target-env=vulkan1.3 -O $< -o $@
+
 build/qwen4_sparse_tiles.spv: shaders/qwen4_sparse_tiles.comp shaders/qwen4_kv.glsl shaders/private_words.glsl | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
 all: $(addprefix build/,$(addsuffix .spv,$(SELECT_STAGES)))

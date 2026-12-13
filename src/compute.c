@@ -5,7 +5,8 @@
 #include <string.h>
 
 #define MAX_TIMESTAMPS 8192
-#define EXTRA_COMMANDS 23
+// Modes 25..30 verify a fork, 31..36 compact its selected side row.
+#define EXTRA_COMMANDS 35
 
 typedef struct { uint64_t device; uint32_t bytes, host; } TransferSpan;
 

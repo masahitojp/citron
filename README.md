@@ -133,6 +133,33 @@ With v2, `CITRON_DFLASH2_LOOKUP=1` additionally enables experimental prompt-base
 CITRON_DFLASH2_LOOKUP=1 diagnostics/bench-dflash2-decode --adaptive --presence-penalty 0 "$model" "$draft_gguf" code.txt
 ```
 
+With `CITRON_DFLASH2_COST=890m-v2`, set `CITRON_DFLASH2_BYPASS=1` to skip the draft forecast on exact suffix matches. The decoder proposes seven tokens from a previous span after matching eight prompt tokens or sixteen tokens of committed history (including the current anchor in the match). The target still verifies the entire block and can reject any proposal. The request-local index starts with the last 8,192 prompt tokens and keeps at most 8,192 spans. Copied rounds do not train the adaptive cost model. This is most useful when reproducing a file with small edits; unrelated prose may see no benefit. It works with or without prompt re-ranking. Compare with the same prompt and check the `bypasses` count:
+
+```sh
+CITRON_DFLASH2_LOOKUP=1 diagnostics/bench-dflash2-decode --bypass --presence-penalty 0 "$model" "$draft_gguf" edit.txt
+```
+
+**Experimental GPU tree verification (Radeon 890M).** Rebuild the native extension and shaders with `rake compile`. Start the resident DFlash2 server with `CITRON_DFLASH2_COST=890m-v2` and one of:
+
+* `CITRON_DFLASH2_TREE=1`: for short windows with a plausible runner-up (probability above 7% in the draft top 16), one four-row GPU pass checks `[anchor, A, A1, B]`. A and B are siblings; only A1 follows A.
+* `CITRON_DFLASH2_TREE=dynamic`: compare the linear window with 3–8 row trees. Each tree adds **one** alternate leaf at depth 1–6. A deeper alternative is discounted by the estimated probability of accepting its ancestors. For example, `[anchor, A, A1, A2, B1]` can retain `[anchor, A, B1]` only if the target selects both A and B1.
+
+* `CITRON_DFLASH2_TREE=multi`: allow the alternate path to use **1–3 tokens** within the same eight rows. The planner follows that path's own draft transitions without another forecast. It can still choose a single alternate or no fork. All alternate tokens must fit before the next four-key pool completes. The target verifies every token, and a rejection commits only the accepted prefix.
+
+All three policies work with `--loop2 FILE` in either pass count, including automatic switching. They require greedy sampling throughout, `presence_penalty: 0`, `repetition_penalty: 1`, batch 256, short-width reuse, default sparse attention and fused FFN. The single-shot CLI, `--looped` (three passes), LangFix and deferred branches stay linear. A fork never crosses a sibling collision at a four-key pool boundary. Exact draft bypass takes precedence.
+
+A side hit incurs an extra GPU submission to compact the retained state and draft features. Compare elapsed throughput and rounds, not just acceptance: both siblings count as proposals. Gains depend on the input. The audit compares all fork logits and the post-commit distribution against scalar decode; with `--loop2` it tests both topologies, including rejected `</think>` tokens. For the benchmark, `--loop2` selects two passes and `--dynamic-tree` rotates linear, fixed and dynamic policies on the same resident graph.
+
+```sh
+CITRON_DFLASH2_LOOKUP=1 diagnostics/bench-dflash2-decode --context-size 65536 --tree --presence-penalty 0 "$model" "$draft_gguf" prose.txt
+CITRON_DFLASH2_LOOKUP=1 diagnostics/bench-dflash2-decode --dynamic-tree --loop2 "$adapter" --presence-penalty 0 "$model" "$draft_gguf" prose.txt
+# Rotate linear, dynamic and multi. extended counts multi-token forks;
+# extra_hits counts accepted alternate tokens after the first, not net savings.
+CITRON_DFLASH2_LOOKUP=1 diagnostics/bench-dflash2-decode --multi-tree --loop2 "$adapter" --presence-penalty 0 "$model" "$draft_gguf" prose.txt
+diagnostics/check-dflash2-tree --loop2 "$adapter" "$model" prose.txt code.txt
+diagnostics/check-dflash2-tree --partial --loop2 "$adapter" "$model" code.txt
+```
+
 Two more opt-in experiments use `CITRON_DFLASH2_COST=890m-v2`:
 
 * `CITRON_DFLASH2_LOOKUP=variable` replaces fixed lookup with the longest 2–12 token suffix found among the 64 most recent matching pairs in the last 8,192 prompt tokens. The bias is +1, +3 or +5 for lengths 2–3, 4–6 or 7–12. Like fixed lookup, it requires a prompt of at least 1,024 tokens. It is not consistently faster than fixed lookup.
