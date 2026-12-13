@@ -11,31 +11,37 @@ class LoopPolicyTest < Minitest::Test
     end
   end
 
-  def mode(messages) = Citron::LoopPolicy.resolve(messages).first
+  def attempts(messages) = Citron::LoopPolicy.resolve(messages).last
 
   def test_parallel_failures_and_retries
     error = {'exitCode'=>1}
     success = {'exit_code'=>0}
-    [batch(error,success),batch(success,error)].each do |history|
-      assert_equal 2,mode(history)
-      assert_equal 1,mode(history+batch(success))
+    [batch(error,success),batch(success,error),batch(error,error)].each do |history|
+      assert_equal [1,'first_failure',1],Citron::LoopPolicy.resolve(history)
+      assert_equal [2,'tool_failure',2],Citron::LoopPolicy.resolve(history*2)
+      assert_equal 3,attempts(history*3)
+      assert_equal 0,attempts(history*3+batch(success))
     end
+    other = batch(error)
+    other.first['tool_calls'].first['function']['arguments'] = '{"command":"lint"}'
+    assert_equal 1,attempts(batch(error)+other)
+    assert_equal 2,attempts(batch(error)*3+other*2+batch(success))
   end
 
   def test_explicit_status_precedes_terminal_text
-    assert_equal 1,mode(batch({'content'=>'Command exited with code 2','isError'=>false}))
-    assert_equal 2,mode(batch({'content'=>'ok','success'=>false}))
-    assert_equal 2,mode(batch({'content'=>'{"exit_code":17}'}))
-    assert_equal 2,mode(batch({'content'=>'FAILED (failures=1)'}))
-    assert_equal 2,mode(batch({'content'=>'=== 1 failed, 2 passed in 0.21s ==='}))
-    assert_equal 1,mode(batch({'content'=>'0 failed, 1 passed'}))
-    assert_equal 1,mode(batch({'content'=>'{"success":false'}))
+    assert_equal 0,attempts(batch({'content'=>'Command exited with code 2','isError'=>false}))
+    assert_equal 1,attempts(batch({'content'=>'ok','success'=>false}))
+    assert_equal 1,attempts(batch({'content'=>'{"exit_code":17}'}))
+    assert_equal 1,attempts(batch({'content'=>'FAILED (failures=1)'}))
+    assert_equal 1,attempts(batch({'content'=>'=== 1 failed, 2 passed in 0.21s ==='}))
+    assert_equal 0,attempts(batch({'content'=>'0 failed, 1 passed'}))
+    assert_equal 0,attempts(batch({'content'=>'{"success":false'}))
   end
 
   def test_ignore_unmatched_tool_results
     history = batch({'isError'=>true})
     history.last['tool_call_id'] = 'other'
-    assert_equal 1,mode(history)
-    assert_equal 1,mode(history.drop(1))
+    assert_equal 0,attempts(history)
+    assert_equal 0,attempts(history.drop(1))
   end
 end

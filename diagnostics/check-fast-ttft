@@ -1,5 +1,5 @@
 #!/usr/bin/env ruby
-# Same warm-up and prompt history on both paths. Compare all first-token
+# Different first requests on fresh graphs. Compare all first-token
 # logits, generated IDs, and cache hits including after a suffix edit.
 require_relative '../lib/citron/prompt_cache'
 require 'digest'
@@ -31,24 +31,29 @@ Citron::Qwen4Verifier.singleton_class.prepend(UseVerifier)
 begin
   tokens = Citron::Vocab.tokens(vocab,sampling.format_prompt(File.binread(file)))
   abort 'Need at least 4096 input tokens' if tokens.size < 4096
-  # 481 prefill tokens leave one scalar row: no specialized sub-32 tail.
-  inputs = {'warm'=>tokens.first(482)}
+  inputs = {}
+  [178,482].each { |n| inputs[n.to_s]=tokens.first(n) }
   32.times { |n| inputs["tail#{n}"]=tokens.first(33+n) }
-  inputs['512']=tokens.first(512)
-  inputs['2048']=tokens.first(2048)
-  inputs['4096']=tokens.first(4096)
-  inputs['edit']=tokens.first(4050)+tokens.last(32)
+  [512,2048,4096].each do |n|
+    inputs[n.to_s]=tokens.first(n)
+    inputs["edit#{n}"]=tokens.first(n-46)+tokens.last(32)
+  end
   reference = {}
   %w[0 1].each do |mode|
     ENV['CITRON_FAST_TTFT'] = mode
     cache = Citron::PromptCache.new(model,vocab,65_536,draft:draft,sessions:1)
     begin
+      # Historically these selected short widths 1 (scalar) and 17.
+      warm = mode == '0' ? 482 : 178
+      cache.generate(tokens.first(warm),1,sampling:sampling,seed:42,reuse:false) { |_| }
+      puts "#{mode} warm #{warm}"
       inputs.each do |key,ids|
         AuditHead.reset
         output=[]
         first=nil
         start=Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        cache.generate(ids,8,sampling:sampling,seed:42,reuse:key=='edit') do |id|
+        edit = key.start_with?('edit')
+        cache.generate(ids,8,sampling:sampling,seed:42,reuse:edit) do |id|
           first ||= Process.clock_gettime(Process::CLOCK_MONOTONIC)
           output << id
         end
@@ -56,6 +61,10 @@ begin
         result=[AuditHead.first,output,cache.cached_tokens]
         reference[key] ||= result
         abort "#{key}: mismatch: #{reference[key].inspect} vs #{result.inspect}" unless reference[key]==result
+        if edit && ENV['CITRON_EDIT_CACHE'] == '1'
+          expected = key.delete_prefix('edit').to_i - 64
+          abort "#{key}: expected #{expected} cached" unless cache.cached_tokens == expected
+        end
         elapsed = first ? format('%.3f s',first-start) : 'EOS'
         puts '%s %-8s %4d cached, %s' % [mode,key,cache.cached_tokens,elapsed]
       end

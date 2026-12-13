@@ -87,6 +87,10 @@ module Citron
     # Record a full-size matrix schedule for the aligned part of a known
     # remainder. The final short schedule consumes real tokens only.
     def self.tail_modes(batch, tokens=nil)
+      # Resident 890M servers must not specialize the graph for the first
+      # client's remainder. Keep the 128/32 schedule and scalar arithmetic
+      # below 32 rows, including after a sampling configuration change.
+      return [[128,20],[32,14]].select { |width,_| width < batch } if tokens == :resident_890m
       bulk = tokens ? (tokens%batch)/128*128 : (batch >= 1024 ? 512 : 0)
       short = tokens ? tokens%batch%32 : 0
       [[bulk,20],[32,14],[short,21]].select { |width,_| width>1 && width<batch }
@@ -94,6 +98,7 @@ module Citron
 
     def initialize(model,layers,capacity,batch:,prompt_tokens:nil,adapter:nil,pass:0,**options)
       @tail_modes = self.class.tail_modes(batch,prompt_tokens)
+      @fast_prompt_tiles = prompt_tokens == :resident_890m && batch == 256 && ENV['CITRON_FAST_PROMPT_TILES'] == '1'
       @shared_scratch = batch >= 1024 && !layers.empty?
       @retain_output = adapter && (layers.last == 11 || (layers.last == 27 && pass < 2))
       if adapter.is_a?(DualCoda)

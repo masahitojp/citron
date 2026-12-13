@@ -65,11 +65,17 @@ Batch 256 uses the eight-token expert shader. On a Radeon 890M with UD-Q4_K_XL a
 
 When serving with batch 256, Citron can keep one extra checkpoint 128–383 tokens before the end of the prompt. This lets requests that change only the final question reuse most of a long code prefix. It uses the existing `--cache-ram` budget (about 73 MiB per extra checkpoint in the tested DFlash2 configuration). Send the same `prompt_cache_key` across related requests and keep the prefix unchanged. This does not accelerate the first request.
 
-#### Optional faster time to first token (890M server)
+For repeated small edits to 512–4,096 token prompts, `CITRON_EDIT_CACHE=1` optionally saves one more state 32–63 tokens before the last input token when that point already lies on a prefill block boundary. It is skipped if the RAM budget is tight. A longer replacement that would cross a larger block falls back to the earlier compatible prefix. The extra snapshot costs memory and some first-request latency, so leave it off for one-shot requests.
 
-After `rake compile`, prefix the server command with `CITRON_FAST_TTFT=1` to accelerate the scalar prefill remainder at batch 256. The first request still determines the same bulk and short schedules as the standard path. If the first request has 482 tokens, for example, a later 512-token request would normally process its last 31 prefill tokens one by one. The fast path runs the verifier trunk on blocks of 8, 8, 8 and 7 real tokens, commits every row and skips the output head. It shares the scalar DeltaNet arithmetic and never pads input. Without a drafter it also loads verifier schedules, which can increase startup time and memory usage. Leave the variable unset for the original path. CLI generation is unaffected.
+#### Reproducible prefill and time to first token (890M server)
 
-Check the two settings on the same request history (all remainders 0–31, 512/2K/4K prompts and a suffix edit):
+The first request no longer selects 890M server prefill widths. At batch 256, fresh prompts use 256, 128 and 32 rows in descending order, then scalar-equivalent arithmetic for fewer than 32 rows. This matches the previous 482-token warm-up schedule; outputs may change from servers previously initialized with other lengths. Reusing a different cached prefix can still change batch boundaries. CLI generation is unaffected.
+
+At batch 256 with a draft model the verifier now handles the scalar remainder by default. For a 512-token prompt it processes the last 31 prefill tokens as 8, 8, 8 and 7 real rows, commits every row and skips the output head. Set `CITRON_FAST_TTFT=0` for scalar steps. Without a drafter the fast path still requires `CITRON_FAST_TTFT=1` because loading verifier schedules can increase startup time and memory usage.
+
+`CITRON_FAST_PROMPT_TILES=1` opts into smaller 64-row WMMA tiles for 128-token Q8 tails and wider compact projections at 32 tokens on the 890M batch-256 server. The benefit was small and workload-dependent; it does not change the 256-row tuning table.
+
+Check first-token logits, generated IDs and cache hits across different warm-ups and scalar/fast paths (all remainders 0–31, 512/2K/4K prompts and suffix edits):
 
 ```sh
 diagnostics/check-fast-ttft "$model" 4k-or-longer.txt "$draft_gguf"
@@ -231,9 +237,18 @@ curl -s http://127.0.0.1:8090/v1/chat/completions -H 'Content-Type: application/
 
 #### Automatic promotion for tool-based repair
 
-For chat, send `"loop_passes":"auto"` or start the server with `--loop2 "$adapter" --loop-auto` to make this the default for clients that cannot send custom fields. Explicit integers always override it. Raw `/v1/completions` remains numeric only. `/props` exposes `chat_template_caps.loop_passes`, `loop_auto` (supported) and `loop_default` (chat default). Final `timings.loop_passes` reports the actual integer; auto requests also report `timings.loop_reason` (`normal` or `tool_failure`).
+For chat, send `"loop_passes":"auto"` or start the server with `--loop2 "$adapter" --loop-auto` to make this the default for clients that cannot send custom fields. Explicit integers always override it. Raw `/v1/completions` remains numeric only. `/props` exposes `chat_template_caps.loop_passes`, `loop_auto` (supported) and `loop_default` (chat default). Final `timings.loop_passes` reports the actual integer; auto requests also report `loop_reason`, `loop_failures` and `reasoning_effort` in `timings`.
 
-Auto starts at 1. After a failed tool result it selects 2 for subsequent model calls, including intervening reads and edits. A successful retry of the same function with the same arguments clears that failure. It returns to 1 once all failures are cleared or a new user turn starts. The server never executes or retries tools. Send the full history: the decision is reconstructed from matching assistant `tool_calls[].id` and tool `tool_call_id` since the latest user message, not from shared server state.
+Auto uses the highest unresolved failure count for any one function and argument set. With `--reasoning low` and no explicit client effort:
+
+| Failed attempts | Passes | Effort | Reason |
+| --- | --- | --- | --- |
+| 0 | 1 | low | `normal` |
+| 1 | 1 | low | `first_failure` |
+| 2 | 2 | low | `tool_failure` |
+| 3 or more | 2 | high | `tool_failure` |
+
+Explicit `reasoning_effort` or `chat_template_kwargs.enable_thinking` is respected, even on repeated failures. Other server effort defaults stay unchanged. Raising effort changes the prompt header and can require a new prefill. Parallel calls of the same operation count as one attempt, with failure taking precedence. Intervening reads and edits do not clear test failures. A successful retry clears that operation; a new user turn resets all counts. The server never executes or retries tools. Send the full history: the decision is reconstructed from matching assistant `tool_calls[].id` and tool `tool_call_id` since the latest user message, not from shared server state.
 
 Prefer boolean `is_error`/`isError`/`success` or integer `exit_code`/`exitCode` fields on tool messages. For shell tools such as `bash`, auto also recognizes these fields in JSON result text and common terminal summaries such as `Command exited with code 1`. Text detection is heuristic: an unmatched command or changed retry arguments can keep the turn promoted; unmarked output counts as success. User text alone never triggers promotion.
 

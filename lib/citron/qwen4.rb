@@ -626,7 +626,7 @@ module Citron
         if (@batch%128).zero? && (first & 255) == TILES.fetch('Q8_0').first &&
            second.zero? && args[9]>=2048 && (args[9]%128).zero? && (args[3]%64).zero?
           key = "dense:#{args[3]}x#{args[9]}" if @tuning && @batch == 256
-          small = key && @tuning[key] == 'small'
+          small = (key && @tuning[key] == 'small') || (@fast_prompt_tiles && @batch == 128)
           tile = small ? 64 : 128
           shader = small ? 'qwen4_small_wmma' : 'qwen4_dense_wmma'
           @prompt_dispatches << [prompt_kernel(shader),args.pack('L16'),args[9]/tile,@batch/tile]
@@ -673,7 +673,7 @@ module Citron
           end
         end
         # Wider projections amortize each weight load across 32 prompt positions.
-        if @batch >= 64 && (first & 255) >= 32 && second.zero?
+        if (@batch >= 64 || (@fast_prompt_tiles && @batch == 32)) && (first & 255) >= 32 && second.zero?
           wide = args[3] >= 1024 && args[9] >= 512
           shader = wide ? 'qwen4_projection32_prompt' : 'qwen4_projection_prompt'
           projection = prompt_kernel(shader, [first,second])

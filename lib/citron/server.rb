@@ -216,7 +216,17 @@ module Citron
       sampling = Sampling.new(reasoning: effort, draft: @draft, **@sampling_options.merge(options))
       conversation = Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto')) if chat
       text = chat ? conversation.prompt(sampling) : data['prompt']
-      passes,loop_reason = LoopPolicy.resolve(data['messages']) if passes == 'auto'
+      if passes == 'auto'
+        passes,loop_reason,failures = LoopPolicy.resolve(data['messages'])
+        # A client effort (including none/off) is a constraint, not a hint.
+        # Only raise an inherited LOW setting, and render the new header
+        # before tokenization so cache matching sees the actual prompt.
+        if failures >= 3 && effort == 'low' && !data['reasoning_effort'] && !kwargs.key?('enable_thinking')
+          effort = 'high'
+          sampling = Sampling.new(reasoning: effort, draft: @draft, **@sampling_options.merge(options))
+          text = conversation.prompt(sampling)
+        end
+      end
       raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
       ids = Vocab.tokens(@vocab, text)
       room = @capacity - ids.length
@@ -246,7 +256,7 @@ module Citron
           reason, usage = run_completion(timings, ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key, passes, &emit)
           stats = timings.to_h
           stats[:loop_passes] = passes if modes.size > 1
-          stats[:loop_reason] = loop_reason if loop_reason
+          stats.merge!(loop_reason:loop_reason, loop_failures:failures, reasoning_effort:effort) if loop_reason
           warn format("citron %s: prefill %d tokens (%.2f tok/s), %d cached; decode %d tokens (%.2f tok/s)",
                       base[:id], stats[:prompt_n], stats[:prompt_per_second], stats[:cache_n],
                       stats[:predicted_n], stats[:predicted_per_second])

@@ -11,6 +11,7 @@ class PromptCacheTest < Minitest::Test
     end
     def position = @tokens.size
     def state_bytes = 16
+    def draft_buffers = []
     def kv_bytes(n) = 8*n
     def snapshot = position
     def rewind(n,state)
@@ -113,7 +114,7 @@ class PromptCacheTest < Minitest::Test
     end
     Citron::Compute.stub(:probe_gpu, 'AMD Radeon 890M') do
       Citron::Qwen4Verifier.stub(:open,open) do
-        [nil,'1','1'].zip([482,482,4096]).each do |setting,length|
+        [nil,'1','1','1'].zip([482,482,4096,178]).each do |setting,length|
           ENV['CITRON_FAST_TTFT'] = setting
           cache = Citron::PromptCache.new(nil,nil,65536)
           warm(cache,Array.new(length,1))
@@ -123,7 +124,36 @@ class PromptCacheTest < Minitest::Test
     end
     assert_equal [false,[[128,20],[32,14]]],seen.first
     assert_equal [true,seen.first.last],seen[1]
-    assert_equal [true,[[128,20],[32,14],[31,21]]],seen[2]
+    assert_equal [seen[1]]*2,seen.drop(2)
+    assert_equal [[128,20],[32,14],[31,21]],Citron::Qwen4PromptGraph.tail_modes(256,4095)
+    assert_equal [],Citron::Qwen4PromptGraph.tail_modes(32,:resident_890m)
+    assert_equal [[32,14]],Citron::Qwen4PromptGraph.tail_modes(128,:resident_890m)
+  ensure
+    ENV['CITRON_FAST_TTFT'] = old
+  end
+
+  def test_draft_server_defaults_to_fast_remainder_only_on_890m_batch_256
+    old = ENV.delete('CITRON_FAST_TTFT')
+    draft = Struct.new(:taps).new([])
+    def draft.run(**) = yield(nil)
+    seen = []
+    open = lambda do |*, batch:, prompt_tokens:, fast_tail:, **, &ready|
+      seen << [batch,prompt_tokens,fast_tail]
+      ready.call(Target.new)
+    end
+    Citron::DraftGraph.stub(:new,draft) do
+      Citron::Qwen4Verifier.stub(:open,open) do
+        [['890M',65536,nil],['890M',65536,'0'],['890M',2048,nil],['RX 7900 XTX',2048,nil]].each do |gpu,capacity,setting|
+          ENV['CITRON_FAST_TTFT'] = setting
+          Citron::Compute.stub(:probe_gpu,"AMD Radeon #{gpu}") do
+            cache = Citron::PromptCache.new(nil,nil,capacity,draft:'draft')
+            warm(cache,Array.new(178,1))
+            cache.close
+          end
+        end
+      end
+    end
+    assert_equal [[256,:resident_890m,true],[256,:resident_890m,false],[32,:resident_890m,false],[32,177,false]],seen
   ensure
     ENV['CITRON_FAST_TTFT'] = old
   end
@@ -183,6 +213,32 @@ class PromptCacheTest < Minitest::Test
       edit[3700] = -2
       assert_equal 0, warm(cache,edit)
     end
+  end
+
+  def test_short_edit_reuses_only_a_compatible_schedule_boundary
+    old = ENV['CITRON_EDIT_CACHE']
+    ENV['CITRON_EDIT_CACHE'] = '1'
+    [512,640,2048,4096].each do |size|
+      with_cache do |cache|
+        ids = (0...size).to_a
+        assert_equal 0,warm(cache,ids,'A')
+        assert_equal 0,warm(cache,ids,'B')
+        edit = ids.first(size-46)+[-1]*32
+        assert_equal size-64,warm(cache,edit,'A')
+        # Growing past a 128- or 256-row boundary must bypass the 32-row
+        # checkpoint, retaining the broader fallback if present.
+        extended = ids.first(size-46)+[-2]*80
+        assert_equal(size < 1024 ? 0 : size-256,warm(cache,extended,'A'))
+      end
+    end
+    with_cache(ram_mib:0) do |cache|
+      ids = (0...512).to_a
+      warm(cache,ids)
+      ids[500] = -1
+      assert_equal 0,warm(cache,ids)
+    end
+  ensure
+    ENV['CITRON_EDIT_CACHE'] = old
   end
 
   def test_suffix_checkpoint_preserves_regular_checkpoints_and_respects_budget

@@ -60,10 +60,12 @@ module Citron
       timings&.start_prompt(fresh, @cached_tokens)
       @drafter&.flush_injection
       suffix = suffix_checkpoint(boundary)
+      edit = edit_checkpoint(boundary,suffix)
       while @target.position < boundary
         pos = @target.position
         stop = [boundary, (pos / SPACING + 1) * SPACING].min
         stop = suffix if suffix && pos < suffix && suffix < stop
+        stop = edit if edit && pos < edit && edit < stop
         if @drafter && stop-pos > 2048
           # Everything before this suffix falls out of the drafter's sliding window.
           @drafter.rewind(nil)
@@ -76,7 +78,7 @@ module Citron
             @drafter.inject(first+i,[32,n-i].min,source_row:i-retained)
           end
         end
-        checkpoint(stop, suffix)
+        checkpoint(stop, suffix, edit)
       end
       if limit.zero?
         timings&.finish_prompt
@@ -121,9 +123,14 @@ module Citron
       park(@session_limit) if @target
       release_graph
       @lifetime = Compute::Lifetime.new
-      # Only accelerate the scalar remainder. The first request still sets
-      # the same bulk and short prefill schedules as the reference path.
-      fast_tail = batch == 256 && ENV['CITRON_FAST_TTFT'] == '1'
+      # Batch 256 is exclusive to 890M; short contexts and fixed Loop 3
+      # use smaller batches shared with other devices.
+      if batch == 256 || (batch < 256 && Compute.probe_gpu(@gpu_index).include?('Radeon 890M'))
+        prompt_tokens = :resident_890m
+      end
+      # Draft graphs already include the verifier schedules. Without one,
+      # retain the opt-in to avoid increasing startup time and memory use.
+      fast_tail = batch == 256 && ENV.fetch('CITRON_FAST_TTFT', @draft ? '1' : '0') == '1'
       draft = DraftGraph.new(@draft,8,target:@model) if @draft
       Qwen4Verifier.open(@model,@capacity,gpu_index:@gpu_index,langfix:@langfix,candidates:candidates,sampling:sampling,
                          taps:draft ? draft.taps : [],batch:batch,ordinary:!draft,fast_tail:fast_tail,looped:@looped,device_features:true,
@@ -139,7 +146,9 @@ module Citron
       max = [tokens.size,boundary].min
       n += 1 while n < max && ids[n] == tokens[n]
       return n if n == tokens.size
-      checkpoints.keys.select { |pos| pos <= n }.max || 0
+      checkpoints.filter_map do |pos,(_,_,edit)|
+        pos if pos <= n && (!edit || compatible_checkpoint?(pos,boundary))
+      end.max || 0
     end
 
     def select_session(key, ids, boundary, reuse)
@@ -212,14 +221,31 @@ module Citron
       candidate
     end
 
-    def checkpoint(position, suffix)
-      @checkpoints.delete_if { |n,_| n % SPACING != 0 && n != suffix }
+    # A small edit can reuse the last 32-row block boundary, but only if
+    # it is also a boundary in the new prompt's 256/128/32 schedule. Never
+    # split a larger matrix dispatch just to add or restore a checkpoint.
+    def compatible_checkpoint?(pos,boundary)
+      return true if pos % 256 == 0
+      pos / 256 == boundary / 256 && (pos % 128 == 0 || pos / 128 == boundary / 128)
+    end
+
+    def edit_checkpoint(boundary,suffix)
+      return unless @prefill_batch == 256 && boundary.between?(511,4095) && ENV['CITRON_EDIT_CACHE'] == '1'
+      candidate = (boundary - 32) / 32 * 32
+      return if candidate == suffix || !compatible_checkpoint?(candidate,boundary)
+      return unless @checkpoints.key?(candidate) || (@target.position < candidate && @target.position % 256 == 0)
+      return if (suffix ? 3 : 2) * state_bytes + parked_bytes > @budget
+      candidate
+    end
+
+    def checkpoint(position, suffix, edit)
+      @checkpoints.delete_if { |n,_| n % SPACING != 0 && n != suffix && n != edit }
       bytes = state_bytes
       return if bytes > @budget
       @checkpoints.shift while !@checkpoints.empty? &&
         (@checkpoints.size >= MAX_CHECKPOINTS || (@checkpoints.size+1)*bytes + parked_bytes > @budget)
       trim_parked(@session_limit-1, (@checkpoints.size+1)*bytes)
-      @checkpoints[position] = [@target.snapshot,@drafter&.snapshot]
+      @checkpoints[position] = [@target.snapshot,@drafter&.snapshot,position == edit]
     end
   end
 end

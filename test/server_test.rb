@@ -112,11 +112,13 @@ class ServerTest < Minitest::Test
     assert_equal 400,request(auto).first
     @server.instance_variable_set(:@loop_modes,[1,2])
     assert_equal 400,request({prompt:'Hi',loop_passes:'auto'},'/v1/completions').first
-    run = lambda do |expected|
+    run = lambda do |expected, failures=0|
       status,body = request(auto)
       assert_equal 200,status
       assert_equal expected,@last_passes
-      assert_equal(expected == 2 ? 'tool_failure' : 'normal', JSON.parse(body).dig('timings','loop_reason'))
+      stats = JSON.parse(body).fetch('timings')
+      assert_equal failures,stats['loop_failures']
+      assert_equal %w[normal first_failure tool_failure][[2,failures].min],stats['loop_reason']
     end
     tool = lambda do |name,cmd,result|
       id = "call_#{messages.size}"
@@ -128,7 +130,9 @@ class ServerTest < Minitest::Test
     tool.call('read','log','Command exited with code 1')
     run.call(1)
     tool.call('bash','test',[{type:'text',text:"failure\nCommand exited with code 1"}])
-    run.call(2)
+    run.call(1,1)
+    tool.call('bash','test','Exit code: 1')
+    run.call(2,2)
     request({messages:messages})
     assert_equal 1,@last_passes
     @server.instance_variable_set(:@loop_auto,true)
@@ -138,12 +142,22 @@ class ServerTest < Minitest::Test
     assert_equal 1,@last_passes
     tool.call('bash','ls','ok')
     tool.call('edit','file','ok')
-    run.call(2)
+    run.call(2,2)
+    tool.call('bash','test','Exit code: 2')
+    @server.instance_variable_set(:@reasoning,'low')
+    run.call(2,3)
+    [{}, {reasoning_effort:'low'}, {reasoning_effort:'none'}, {chat_template_kwargs:{enable_thinking:false}}].zip(%w[high low off off]).each do |options,level|
+      status,body = request(auto.merge(options)) do |sampling,*|
+        assert_includes sampling.format_prompt('hello'),"Reasoning effort is set to #{level}."
+      end
+      assert_equal 200,status
+      assert_equal level,JSON.parse(body).dig('timings','reasoning_effort')
+    end
     tool.call('bash','test','PASS')
     run.call(1)
     tool.call('bash','test','normal text')
     messages.last[:is_error] = true
-    run.call(2)
+    run.call(1,1)
     messages << {role:'user',content:'Next task'}
     run.call(1)
   end

@@ -13,13 +13,25 @@ module Citron
       start = messages.rindex { |m| m['role'] == 'user' }
       pending = {}
       calls = {}
-      failures = {}
+      results = {}
+      # Count failed attempts, not tool messages. Commit a whole parallel
+      # batch together so a success cannot erase an earlier retry count.
+      finish_batch = lambda do
+        results.each do |operation,failed|
+          if failed
+            pending[operation] = pending.fetch(operation,0) + 1
+          else
+            pending.delete(operation)
+          end
+        end
+        results.clear
+      end
       messages.drop(start ? start+1 : 0).each do |msg|
         case msg['role']
         when 'assistant'
           # A failure wins over another result for the same operation in a
           # parallel batch, regardless of the order in which results arrive.
-          failures.clear
+          finish_batch.call
           calls.clear
           msg.fetch('tool_calls',[]).each do |call|
             fn = call['function']
@@ -31,15 +43,16 @@ module Citron
         when 'tool'
           operation = calls.delete(msg['tool_call_id'])
           next unless operation
-          if failed?(msg,operation.first)
-            failures[operation] = pending[operation] = true
-          elsif !failures[operation]
-            pending.delete(operation)
-          end
+          results[operation] ||= failed?(msg,operation.first)
         end
       end
-      return [2,'tool_failure'] unless pending.empty?
-      [1,'normal']
+      finish_batch.call
+      retries = pending.values.max || 0
+      case retries
+      when 0 then [1,'normal',0]
+      when 1 then [1,'first_failure',1]
+      else [2,'tool_failure',retries]
+      end
     end
 
     def self.failed?(msg,name)
