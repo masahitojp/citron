@@ -86,6 +86,11 @@ build/dflash2_head%.spv: shaders/tile_matvec.comp shaders/tile_dot.glsl shaders/
 build/dflash2_features.spv build/dflash2_top16.spv: build/%.spv: shaders/%.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
 
+all: build/dflash2_active.spv
+
+build/dflash2_active.spv: shaders/dflash2.comp | build
+	glslc --target-env=vulkan1.3 -DACTIVE_TILES -O $< -o $@
+
 build/dflash2.spv: shaders/dflash2.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
 
@@ -98,6 +103,11 @@ all: build/qwen4_mix_q8.spv build/qwen4_norm_decode.spv build/qwen4_norm_scalar.
 
 build/qwen4_norm_scalar.spv build/qwen4_delta_scalar.spv: build/%.spv: shaders/%.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
+
+all: build/qwen4_mix_reuse.spv
+
+build/qwen4_mix_reuse.spv: shaders/qwen4_mix_q8.comp | build
+	glslc --target-env=vulkan1.3 -DMIX_REUSE -O $< -o $@
 
 build/qwen4_mix_q8.spv: shaders/qwen4_mix_q8.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@

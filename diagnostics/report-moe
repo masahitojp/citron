@@ -1,0 +1,45 @@
+#!/usr/bin/env ruby
+require 'json'
+abort "Usage: #{$0} PROFILE.jsonl BANDWIDTH.jsonl" unless ARGV.size==2
+
+def median(xs)
+  xs=xs.sort
+  (xs[(xs.size-1)/2]+xs[xs.size/2])/2.0
+end
+
+stream = File.readlines(ARGV[1]).map { |s| JSON.parse(s).fetch('read_GBs') }
+abort 'No bandwidth samples' if stream.empty?
+reference = median(stream)
+traces = File.readlines(ARGV[0]).map { |s| JSON.parse(s) }
+rows=[]
+traces.select { |trace| trace['replay'] }.each do |trace|
+  live = traces.find { |t| !t['replay'] && t['file']==trace['file'] && t['sha256']==trace['sha256'] }
+  abort 'Missing matching live run' unless live && live['rows'].size==trace['rows'].size
+  trace['rows'].zip(live['rows']).each do |row,actual|
+    width=row['width']
+    abort 'Replay mismatch' unless row.values_at('width','accepted')==actual.values_at('width','accepted')
+    next if width==1
+    payload=row.fetch('moe')
+    gpu=row.fetch('gpu_ms')
+    gate=gpu.sum { |k,v| k.start_with?('gate:','qwen4_ffn_reuse_gate','qwen4_gate256') ? v : 0 }
+    down=gpu.fetch('qwen4_ffn_verify_down')
+    abort 'Missing timing data' unless gate.positive? && down.positive?
+    rows << {width:width,round:actual.fetch('round_ms'),gate:gate,down:down,
+             unique:payload['unique'].fdiv(payload['layers']),
+             gate_mb:payload['gate_bytes']/1e6,down_mb:payload['down_unique_bytes']/1e6,
+             gate_saved:1.0-payload['gate_bytes'].fdiv(payload['gate_unshared_bytes']),
+             down_all:payload['down_bytes']/1e6}
+  end
+end
+abort 'No MoE replay rows' if rows.empty?
+puts 'Streaming read reference: %.2f GB/s (%d runs)' % [reference,stream.size]
+puts 'M rounds experts/layer live_ms GateUp_ms Down_ms GateUp_MB Down_MB(unique/all) GateUp_GBs Down_GBs(unique/all) GateUp_saved'
+rows.group_by { |r| r[:width] }.sort.each do |width,samples|
+  med = ->(key) { median(samples.map { |r| r[key] }) }
+  gb = ->(key,stage) { median(samples.map { |r| r[key]/r[stage] }) }
+  puts '%d %5d %8.1f %8.2f %9.2f %7.2f %9.1f %7.1f/%7.1f %9.2f %7.2f/%7.2f %7.1f%%' %
+    [width,samples.size,med[:unique],med[:round],med[:gate],med[:down],med[:gate_mb],med[:down_mb],med[:down_all],
+     gb[:gate_mb,:gate],gb[:down_mb,:down],gb[:down_all,:down],med[:gate_saved]*100]
+end
+puts 'All speeds are compact weight bytes per GPU timestamp interval, not hardware DRAM counters.'
+puts 'Down reads weights by router slot. Repeated weights can hit cache; unique counts each expert once.'

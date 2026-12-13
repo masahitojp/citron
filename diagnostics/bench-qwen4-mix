@@ -1,0 +1,52 @@
+#!/usr/bin/env ruby
+# Standalone GPU check: same packed Q8 matrices, FP32 streams, and low-rank
+# inputs for both dispatch orders. Compare FP32 and optional Q8 outputs,
+# including untouched padding, and time only the mixer dispatches.
+require 'json'
+require_relative '../lib/citron/compute'
+
+vk = Citron::Compute
+abort 'Expected Radeon 890M' unless vk.probe_gpu(nil).include?('Radeon 890M')
+count = 16 # Stream 34 MiB of weights to avoid timing a single cached matrix.
+weights = 272*2048
+low = count*weights
+norm = low+8*260
+out = norm+8192*8
+qx = out+2048*8*count
+size = qx+640*8*count
+rng = Random.new(42)
+# Each tile contains 256 packed code words and 32 positive FP16 scales.
+tiles = Array.new(256) { rng.bytes(256*4)+Array.new(32) { rng.rand(0x1800..0x2200) }.pack('S*') }.join
+inputs = Array.new((8192+260)*8) { rng.rand*2-1 }.pack('e*')
+sentinel = "\xff".b*((size-out)*4)
+(2..8).each do |width|
+  [false,true].each do |pack|
+    ref = nil
+    times = %w[qwen4_mix_q8 qwen4_mix_reuse].map do |name|
+      shader = File.expand_path("../build/#{name}.spv",__dir__)
+      vk.open(size*4,shader,profile_decode:true) do |ctx,mem|
+        (low*4/tiles.bytesize).times { |i| mem[i*tiles.bytesize,tiles.bytesize] = tiles }
+        mem[low*4,inputs.bytesize] = inputs
+        mem[out*4,sentinel.bytesize] = sentinel
+        vk.check(vk.upload(ctx))
+        count.times do |i|
+          args = [low,i*weights,norm,out+i*2048*8,260,8192,2048,pack ? qx+i*640*8 : 0,640]
+          vk.record_grid(ctx,0,args.pack('L*').ljust(64,"\0"),64,width,1)
+        end
+        vk.output(ctx,out*4,sentinel.bytesize)
+        vk.check(vk.finish(ctx))
+        buf = "\0"*(count*8)
+        samples = Array.new(20) do
+          vk.check(vk.run(ctx))
+          raise 'missing timestamps' unless vk.last_times(ctx,buf,count)==count
+          buf.unpack('d*').sum/count*1000
+        end.drop(5)
+        data = mem[out*4,sentinel.bytesize]
+        ref ||= data
+        abort "Mixer output mismatch: width=#{width} pack=#{pack}" unless data==ref && data!=sentinel
+        samples.sort[7]
+      end
+    end
+    puts JSON.generate(width:width,pack:pack,baseline_us:times.first,reuse_us:times.last)
+  end
+end

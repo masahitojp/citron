@@ -19,6 +19,7 @@ module Citron
 
     def initialize(*args, taps: [], device_features: false, decode_tuning: nil, short_reuse: false, **kwargs)
       @short_reuse = short_reuse
+      @mix_reuse = short_reuse && ENV['CITRON_MIX_REUSE'] != '0'
       @decode_tuning = decode_tuning
       @prefix_states = {}
       @recurrent_commits = []

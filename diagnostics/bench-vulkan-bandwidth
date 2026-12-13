@@ -1,0 +1,56 @@
+#!/usr/bin/env ruby
+# Streaming read reference using the same device allocation and GPU timestamps
+# as the Qwen4 verifier. Not a measurement of DRAM bus transactions.
+require 'tmpdir'
+require 'json'
+require_relative '../lib/citron/compute'
+shader = <<~GLSL
+  #version 460
+  layout(local_size_x=128) in;
+  layout(binding=0,std430) buffer Data { uvec4 w[]; };
+  layout(push_constant) uniform Params {uint base, dst;} p;
+  shared uvec4 partial[128];
+  void main() {
+      uint lane=gl_LocalInvocationID.x, group=gl_WorkGroupID.x;
+      uint offset=p.base+group*2048+lane;
+      uvec4 sum=uvec4(0);
+      for(uint j=0;j<16;j++) sum+=w[offset+j*128];
+      partial[lane]=sum;
+      barrier();
+      if(lane<8) {
+          uvec4 result=uvec4(0);
+          for(uint j=0;j<16;j++) result+=partial[lane+j*8];
+          w[p.dst+group*8+lane]=result;
+      }
+  }
+GLSL
+vk=Citron::Compute
+Dir.mktmpdir('citron-bandwidth') do |dir|
+  File.write(dir+'/read.comp',shader)
+  abort 'glslc failed' unless system('glslc','--target-env=vulkan1.3','-O',dir+'/read.comp','-o',dir+'/read.spv')
+  bytes=256*1024*1024
+  vk.open(bytes+bytes/256,dir+'/read.spv',profile_decode:true) do |ctx,mem|
+    rng=Random.new(42)
+    sample=nil
+    (bytes>>20).times do |i|
+      data=rng.bytes(1<<20)
+      sample ||= data
+      mem[i<<20,data.bytesize]=data
+    end
+    vk.check(vk.upload(ctx))
+    vk.record_grid(ctx,0,[0,bytes/16].pack('L*').ljust(64,"\0"),bytes/32768,1,1)
+    vk.output(ctx,bytes,16)
+    vk.check(vk.finish(ctx))
+    buf="\0"*8
+    times=Array.new(26) do
+      vk.check(vk.run(ctx))
+      raise 'missing timestamp' unless vk.last_times(ctx,buf,1)==1
+      buf.unpack1('d')
+    end.drop(5)
+    expected=4.times.map { |i| 256.times.sum { |j| sample.unpack1('L',offset:128*j+4*i) } & 0xffffffff }
+    raise 'checksum mismatch' unless mem[bytes,16].unpack('L4')==expected
+    ms=times.sort[10]
+    puts JSON.generate(device:vk.device_name(ctx).to_s,bytes_read:bytes,bytes_written:bytes/256,
+                       median_ms:ms,read_GBs:bytes/ms/1e6,total_GBs:bytes*257/256/ms/1e6,samples_ms:times)
+  end
+end

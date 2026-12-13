@@ -1,0 +1,56 @@
+#!/usr/bin/env ruby
+# Compare the attention + merge dispatches, without loading model weights.
+# The reference SPIR-V may predate merge's extra params argument.
+require 'json'
+require_relative '../lib/citron/compute'
+
+abort "Usage: #{$0} REFERENCE.spv [CANDIDATE.spv]" unless ARGV.size.between?(1,2)
+reference, candidate = ARGV
+candidate ||= File.expand_path('../build/dflash2_active.spv',__dir__)
+vk = Citron::Compute
+# Start with a full ring so empty tiles contain stale values on subsequent runs.
+lengths = [3100,1,24,25,31,32,33,64,128,256,512,1024,1536,2040,2041,2047,2048,2049]
+first = 2017
+q = lengths.size*4
+k = q+8*2048
+v = k+2056*128
+tiles = v+2056*128
+out = tiles+128*64*130
+rng = Random.new(42)
+# Finite, signed Q (FP32), K/V (packed pairs of FP16).
+inputs = Array.new(8*2048) { rng.rand*2-1 }.pack('e*') +
+         Array.new(2056*128*4) { rng.rand(0x2800..0x3c00) | (rng.rand(2)<<15) }.pack('S*')
+[2,4,8].each do |width|
+  stride = width*2048
+  bytes = (out+lengths.size*stride)*4
+  expected = nil
+  medians = [reference,candidate].map do |shader|
+    vk.open(bytes,shader,profile_decode:true,host_table_bytes:4096) do |ctx,mem|
+      mem[q*4,inputs.size] = inputs
+      lengths.each_with_index { |n,i| mem[16*i,16] = [n+first,width,first,1].pack('L4') }
+      vk.check(vk.upload(ctx))
+      lengths.each_index do |i|
+        vk.record_grid(ctx,0,[2,q,tiles,k,v,4*i].pack('L*').ljust(64,"\0"),64,width,16)
+        vk.record_grid(ctx,0,[3,tiles,out+i*stride,4*i].pack('L*').ljust(64,"\0"),16,width,1)
+      end
+      vk.output(ctx,out*4,bytes-out*4)
+      vk.check(vk.finish(ctx))
+      buf = "\0"*(lengths.size*16)
+      samples = Array.new(26) do
+        vk.check(vk.run(ctx))
+        raise 'missing timestamps' unless vk.last_times(ctx,buf,lengths.size*2)==lengths.size*2
+        buf.unpack('d*').each_slice(2).map(&:sum)
+      end
+      data = mem[out*4,bytes-out*4]
+      expected ||= data
+      unless data == expected
+        i = lengths.each_index.find { |j| data.byteslice(j*stride*4,stride*4)!=expected.byteslice(j*stride*4,stride*4) }
+        abort "Attention mismatch at width #{width}, history #{lengths[i]}"
+      end
+      samples.drop(5).transpose.map { |times| times.sort[10] }
+    end
+  end
+  lengths.each_with_index do |n,i|
+    puts JSON.generate(width:width,history:n,reference_ms:medians[0][i],candidate_ms:medians[1][i])
+  end
+end

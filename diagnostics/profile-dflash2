@@ -48,6 +48,14 @@ module TraceRounds
       if TraceRounds.replay && ids.size > 1
         row[:gpu_ms] = verification_times(ids.size)
         raise 'missing GPU timestamps' if row[:gpu_ms].empty?
+        if defined?(MoECapture)
+          totals = Hash.new(0)
+          @active.each do |graph,_,arena|
+            graph.moe_payload(arena,ids.size).each { |key,value| totals[key] += value }
+          end
+          raise 'expected short-width expert reuse' if totals.empty?
+          row[:moe] = totals
+        end
       end
       result
     end
@@ -79,13 +87,14 @@ Citron::Qwen4Verifier.prepend(TraceRounds::Target)
 Citron::DFlash2::AdaptiveWindow.prepend(TraceRounds::Window)
 
 $stdout.sync = true
-capacity, limit, repeats, gpu = 65_536, 256, 3, false
+capacity, limit, repeats, gpu, moe = 65_536, 256, 3, false, false
 parser = OptionParser.new do |o|
   o.banner = "Usage: #{$0} [options] MODEL.gguf DRAFT.gguf PROMPT.txt [...] > trace.jsonl"
   o.on('--context-size N',Integer) { |n| capacity=n }
   o.on('--max-output-tokens N',Integer) { |n| limit=n }
   o.on('--repeats N',Integer) { |n| repeats=n }
   o.on('--gpu-replay','Replay first run per prompt with verifier timestamps') { gpu=true }
+  o.on('--moe','Capture expert reuse and compact weight bytes on GPU replay (890M)') { moe=gpu=true }
 end
 parser.parse!
 abort parser.to_s unless ARGV.size>=3 && repeats.positive? && limit>1
@@ -107,6 +116,10 @@ begin
   mismatches = 0
   [false,true].first(gpu ? 2 : 1).each do |replay|
     ENV['CITRON_PROFILE_VERIFY_WIDTH'] = replay ? 'all' : nil
+    if replay && moe
+      require_relative 'moe_capture'
+      Citron::Qwen4VerifierGraph.prepend(MoECapture)
+    end
     cache=Citron::PromptCache.new(model,vocab,capacity,draft:draft,sessions:1)
     begin
       inputs.each_with_index do |(file,ids),index|

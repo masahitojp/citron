@@ -1,4 +1,7 @@
 #version 460
+#ifdef ACTIVE_TILES
+#extension GL_EXT_control_flow_attributes : require
+#endif
 #extension GL_KHR_shader_subgroup_arithmetic : require
 layout(local_size_x=128) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
@@ -52,12 +55,24 @@ void conv() {
     if(p.d!=0) v+=readf(p.d+j);
     put(p.outv+j,v);
 }
+#ifdef ACTIVE_TILES
+uint attention_length(uint params,uint end) {
+    return min(2048u,end-w[params+2]);
+}
+#endif
 // Score 32 keys per tile. Each subgroup divides one 128-channel head
 // across its lanes, then the workgroup accumulates the tile's weighted V.
 void attention() {
     uint head=gl_WorkGroupID.z,pos=w[p.c],end=pos+row+1;
+#ifdef ACTIVE_TILES
+    uint length=attention_length(p.c,end);
+    // A uniform return before any barrier. Merge ignores these stale tiles.
+    if(group*32>=length) return;
+    uint first=end-length+group*32;
+#else
     uint start=max(w[p.c+2],end-min(end,2048u));
     uint first=start+group*32;
+#endif
     uint q=p.x+(row*16+head)*128;
     for(uint i=gl_SubgroupID;i<32;i+=gl_NumSubgroups) {
         uint t=first+i, slot=t<pos ? t%2048 : 2048+t-pos;
@@ -71,15 +86,45 @@ void attention() {
     }
     barrier();
     uint outp=p.outv+((row*16+head)*64+group)*130;
+#ifndef ACTIVE_TILES
     if(first>=end) { if(lane==0){put(outp,-1e30);put(outp+1,0);} return; }
-    if(lane==0) {
-        float peak=scores[0],sum=0;
-        for(uint i=1;i<32;i++) peak=max(peak,scores[i]);
-        for(uint i=0;i<32;i++) { scores[i]=exp(scores[i]-peak); sum+=scores[i]; }
-        put(outp,peak); put(outp+1,sum);
+#else
+    if(gl_SubgroupSize>=32) {
+        // Parallelize the exponentials, but preserve the serial FP32 sum.
+        uint i=gl_SubgroupInvocationID;
+        if(gl_SubgroupID==0 && i<32) {
+            float score=scores[i], peak=subgroupMax(score);
+            scores[i]=exp(score-peak);
+            if(i==0) put(outp,peak);
+        }
+        barrier();
+        if(lane==0) {
+            float sum=0;
+            for(uint j=0;j<32;j++) sum+=scores[j];
+            put(outp+1,sum);
+        }
+    } else
+#endif
+    {
+        if(lane==0) {
+            float peak=scores[0],sum=0;
+            for(uint i=1;i<32;i++) peak=max(peak,scores[i]);
+            for(uint i=0;i<32;i++) { scores[i]=exp(scores[i]-peak); sum+=scores[i]; }
+            put(outp,peak); put(outp+1,sum);
+        }
+        barrier();
     }
-    barrier();
     float weighted=0;
+#ifdef ACTIVE_TILES
+    // Full history tiles never need the provisional slots. Expose independent
+    // ring loads to the compiler without changing the accumulation order.
+    if(first+32<=pos) {
+        [[unroll]] for(uint i=0;i<32;i++) {
+            vec2 v=unpackHalf2x16(w[p.b+(((first+i)%2048)*2+head/8)*64+lane%64]);
+            weighted+=scores[i]*v[lane/64];
+        }
+    } else
+#endif
     for(uint i=0;i<min(32u,end-first);i++) {
         uint t=first+i,slot=t<pos?t%2048:2048+t-pos;
         vec2 v=unpackHalf2x16(w[p.b+(slot*2+head/8)*64+lane%64]);
@@ -89,15 +134,20 @@ void attention() {
 }
 void merge_attention() {
     uint base=p.x+(row*16+group)*64*130;
+#ifdef ACTIVE_TILES
+    uint count=(attention_length(p.a,w[p.a]+row+1)+31)/32;
+#else
+    const uint count=64;
+#endif
     if(lane==0) {
         float peak=-1e30,total=0;
-        for(uint i=0;i<64;i++) peak=max(peak,readf(base+i*130));
-        for(uint i=0;i<64;i++) { scores[i]=exp(readf(base+i*130)-peak); total+=scores[i]*readf(base+i*130+1); }
+        for(uint i=0;i<count;i++) peak=max(peak,readf(base+i*130));
+        for(uint i=0;i<count;i++) { scores[i]=exp(readf(base+i*130)-peak); total+=scores[i]*readf(base+i*130+1); }
         partial[0]=1/total;
     }
     barrier();
     float v=0;
-    for(uint i=0;i<64;i++) if(scores[i]>0) v+=scores[i]*readf(base+i*130+2+lane);
+    for(uint i=0;i<count;i++) if(scores[i]>0) v+=scores[i]*readf(base+i*130+2+lane);
     put(p.outv+(row*16+group)*128+lane,v*partial[0]);
 }
 vec2 bf(uint word) { return uintBitsToFloat(uvec2(word<<16,word&0xffff0000u)); }

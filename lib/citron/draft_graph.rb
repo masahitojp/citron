@@ -70,7 +70,8 @@ module Citron
       raise 'missing shared draft buffers' if (@shared_head && !buffers) || (buffers && buffers.size!=6)
       @kernels = {}
       @first = @next_pos = @pending_injection = nil
-      code = File.expand_path('../../build/dflash2.spv',__dir__)
+      shader = ENV['CITRON_DFLASH2_ACTIVE_TILES']=='1' ? 'dflash2_active' : 'dflash2'
+      code = File.expand_path("../../build/#{shader}.spv",__dir__)
       profile = ENV['CITRON_PROFILE_DRAFT']=='1'
       @profile_labels = [] if profile
       Compute.open(@words*4,code,profile_decode:profile,host_table_bytes:2*@vocab*512,
@@ -329,7 +330,7 @@ module Citron
         matrix(b+'attn_q.weight',@convolved,@proj,n,prepared:true)
         dispatch(0,[16,n],0,@proj,@q,128,@weights.fetch(b+'attn_q_norm.weight'),16,@params,0)
         dispatch(0,[64,n,16],2,@q,@tiles,*@kv[i],@params)
-        dispatch(0,[16,n],3,@tiles,@convolved)
+        dispatch(0,[16,n],3,@tiles,@convolved,@params)
         matrix(b+'attn_output.weight',@convolved,@proj,n)
         convolution(b+'attn',@proj,@hidden,1,residual)
         norm(@hidden,@norm,b+'ffn_norm.weight',n)

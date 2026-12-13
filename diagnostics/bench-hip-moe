@@ -1,0 +1,140 @@
+#!/usr/bin/env ruby
+# Capture real Qwen4 expert plans, Q8 inputs and outputs. Replay the Gate/Up
+# dispatch on compacted active experts only, preserving slot and token order.
+require 'tmpdir'
+require 'json'
+require_relative '../lib/citron/qwen4_verifier'
+
+module GateCapture
+  def fields
+    return [] unless @ffn_scratch
+    @ffn_scratch.zip([257,8,8,640,1440])
+  end
+
+  def extra_transfer_ranges
+    super+fields.map { |addr,n| [addr,8*n] }
+  end
+
+  def record_aux_outputs(ctx,width)
+    super
+    return unless width.between?(2,8)
+    fields.each { |addr,n| Citron::Compute.output(ctx,addr*4,width*n*4) }
+  end
+
+  # The last layer in each arena leaves its routing and activations in scratch.
+  def sample(mem,width,dir)
+    return unless @ffn_scratch
+    op=@verify[width].last.reverse.find do |entry|
+      %w[qwen4_gate256 qwen4_ffn_reuse_gate].include?(@prompt_kernels.key(entry[0])&.first)
+    end
+    raise 'expected short-width reuse' unless op
+    args=op[1].unpack('L16')
+    t=@weights.values.find { |off,*| off==args[3] }[1]
+    raise 'unexpected scratch layout' unless args.values_at(11,2,12,0,1)==@ffn_scratch
+    file=File.join(dir,"#{t.name.split('.')[1]}-#{width}")
+    File.binwrite(file,fields.map { |addr,n| mem[addr*4,width*n*4] }.join)
+  end
+end
+
+def capture(model,prompt,dir)
+  Citron::Qwen4VerifierGraph.prepend(GateCapture)
+  vocab=Citron::Vocab.open(model.path)
+  begin
+    ids=Citron::Vocab.tokens(vocab,File.binread(prompt))
+  ensure
+    Citron::Vocab.close(vocab)
+  end
+  abort 'expected at least 264 prompt tokens' if ids.size<264
+  Citron::Qwen4Verifier.open(model,8192,batch:32) do |ver|
+    ver.prefill(ids.first(256))
+    [2,4,8].each do |width|
+      ver.verify(ids.slice(256,width))
+      ver.instance_variable_get(:@active).each { |graph,_,mem| graph.sample(mem,width,dir) }
+      ver.commit(0)
+    end
+  end
+end
+
+def replay(model,layer,width,file,dir,hip)
+  vk=Citron::Compute
+  weights=Citron::Weights
+  plan,ids,_,input,ref=File.open(file,'rb') do |io|
+    [257,8,8,640,1440].map { |n| weights.read_exact(io,n*width*4) }
+  end
+  ids=ids.unpack('L*')
+  experts=ids.uniq
+  raise 'invalid routing' unless ids.each_slice(8).all? { |group| group.uniq.size==8 && group.max<256 }
+  # Validate slot masks before either backend indexes the input and output.
+  expected = Hash.new(0)
+  ids.each_with_index { |id,i| expected[id] |= (i%8+1) << (4*(i/8)) }
+  expected[:shared] = (0x99999999 >> (4*(8-width)))
+  width.times do |t|
+    masks = plan.unpack('L9',offset:t*257*4)
+    (ids.slice(8*t,8)+[:shared]).each_with_index do |id,slot|
+      raise 'invalid expert plan' unless masks[slot]==(expected.delete(id) || 0)
+    end
+  end
+  ids=ids.map { |id| experts.index(id) }.pack('L*')
+  gate,up,sg,su=%w[gate_exps up_exps gate_shexp up_shexp].map { |name| model.tensors.fetch("blk.#{layer}.ffn_#{name}.weight") }
+  raise 'unsupported gate' unless %w[Q4_K Q5_K].include?(gate.type) && [gate,up].all? { |t| t.type==gate.type && t.dims==[2048,512,256] }
+  raise 'unsupported shared expert' unless [sg,su].all? { |t| t.type=='Q8_0' && t.dims==[2048,512] }
+  fmt=Citron::Qwen4::TILES.fetch(gate.type).first
+  stride=weights.row_size(gate)*512/4
+  shared=weights.row_size(sg)*512/4
+  count=experts.size
+  words=2*(stride*count+shared)
+  # w, gate + up for routed, shared gate + up, then packed data from capture.
+  args=[words+(257+8)*width,words+(257+8+640)*width,words+257*width,0,stride*count,stride,stride,
+        2*stride*count,2*stride*count+shared,2048,0,words]
+  size=args[1]*4+2*ref.bytesize
+  vk.open(size,'build/prepare.spv',profile_decode:true) do |ctx,mem|
+    %w[qwen4_ffn_reuse_gate qwen4_gate256].each do |name|
+      code=File.binread("build/#{name}.spv")
+      vk.check(vk.add_wave32_variant(ctx,code,code.bytesize,2,[fmt,40].pack('L2')))
+    end
+    File.open(model.path,'rb') do |io|
+      [gate,up].each_with_index do |tensor,j|
+        experts.each_with_index do |expert,i|
+          io.seek(tensor.offset+expert*stride*4)
+          data=weights.read_exact(io,stride*4)
+          status=weights.compact_tiles(fmt-32,data,mem+(j*count+i)*stride*4,2048,512)
+          raise 'packing failed' unless status.zero?
+        end
+      end
+      [sg,su].each_with_index { |t,i| weights.load(io,t,mem+args[7+i]*4,false,tile_words: :compact) }
+    end
+    mem[words*4,(args[1]-words)*4]=plan+ids+input
+    File.binwrite(dir+'/packed',mem[0,args[1]*4]+ref)
+    vk.check(vk.upload(ctx))
+    [1,2].each do |kernel|
+      params=args.dup
+      params[1]+=(kernel-1)*ref.bytesize/4
+      vk.record_grid(ctx,kernel,params.pack('L*').ljust(64,"\0"),144,width,1)
+    end
+    vk.output(ctx,args[1]*4,2*ref.bytesize)
+    vk.check(vk.finish(ctx))
+    buf="\0"*16
+    times=Array.new(26) do
+      vk.check(vk.run(ctx))
+      raise 'missing timestamps' unless vk.last_times(ctx,buf,2)==2
+      buf.unpack('d2')
+    end.drop(5).transpose.map { |values| values.sort[10] }
+    raise 'invalid timestamps' unless times.all?(&:positive?)
+    raise 'Vulkan replay differs from captured output' unless mem[args[1]*4,2*ref.bytesize]==ref*2
+    puts JSON.generate(backend:'vulkan',layer:layer,format:fmt,width:width,experts:count,bytes:words*4,ms512:times[0],ms256:times[1])
+  end
+  abort 'HIP replay failed' unless system(hip,dir+'/packed',layer.to_s,fmt.to_s,width.to_s,count.to_s)
+end
+
+$stdout.sync=true
+ENV.delete('CITRON_PROFILE_PROMPT')
+abort "Usage: #{$0} MODEL.gguf PROMPT.txt [HIP_EXECUTABLE]" unless ARGV.size.between?(2,3)
+abort 'Expected Radeon 890M with short-width reuse' unless Citron::Qwen4VerifierGraph.short_reuse?(nil,32)
+model=Citron::GGUF.new(ARGV[0])
+Dir.mktmpdir('citron-moe') do |dir|
+  fixtures=ENV['CITRON_MOE_FIXTURES'] || dir
+  capture(model,ARGV[1],dir) unless ENV['CITRON_MOE_FIXTURES']
+  [7,31].product([2,4,8]).each do |layer,width|
+    replay(model,layer,width,File.join(fixtures,"#{layer}-#{width}"),dir,ARGV[2] || 'build/bench-hip-moe')
+  end
+end

@@ -65,6 +65,43 @@ class DecodeTuningTest < Minitest::Test
     ENV['CITRON_SHORT_REUSE'] = old
   end
 
+  def test_fused_mixer_keeps_q8_destination_live_while_reading_normalized_streams
+    normalized = Citron::Graph::TEMP_BASE
+    qx = normalized+8192
+    gates, mixed, down, low_q = (100..103).to_a
+    op = [22,normalized,gates,mixed,2048,4]
+    unit = Citron::Qwen4::RowUnit.new(nil,nil,nil,{},false)
+    @graph.instance_variable_set(:@mix_operands,{mixed=>[down,unit]})
+    @graph.instance_variable_set(:@prefill_mix,{})
+    assert_equal op+[down],@graph.send(:temporary_operands,0,op)
+
+    # Projection packing is attached to the unit after the mix is recorded.
+    unit.state[:qx] = qx
+    @graph.instance_variable_set(:@prefill_mix,{gates=>[999,low_q]})
+    live = @graph.send(:temporary_operands,0,op)
+    assert_equal op+[down,qx,low_q],live
+    # Feed the actual allocator an unfused mix followed by prepare. Without
+    # the early Q8 write the two spans would be disjoint and alias at run time.
+    graph = @graph
+    graph.instance_variable_set(:@temporary,{normalized=>8192,qx=>640})
+    graph.instance_variable_set(:@next_temporary,qx+640)
+    graph.instance_variable_set(:@matrix_partials,{})
+    graph.instance_variable_set(:@words,256)
+    graph.instance_variable_set(:@position,1)
+    graph.instance_variable_set(:@input,2)
+    graph.instance_variable_set(:@output,3)
+    graph.instance_variable_set(:@checkpoints,{})
+    graph.instance_variable_set(:@prompt_dispatches,[])
+    graph.instance_variable_set(:@prompt_params,''.b)
+    graph.instance_variable_set(:@verify,{})
+    ops = [[0,32,op],[2,64,[mixed,0,0,0,0,qx]]]
+    graph.instance_variable_set(:@dispatches,ops)
+    graph.stub(:pinned_temporaries,[]) do
+      graph.stub(:relocate_extra_inputs,nil) { graph.send(:place_temporaries) }
+    end
+    assert_operator ops[1][2][5],:>=,ops[0][2][1]+8192
+  end
+
   def test_gate_uses_same_grid_and_wave32
     op = dispatch('qwen4_ffn_reuse_gate',[44,40],144)
     tune(4,{'gate:4:44:40'=>'wg256'},op)

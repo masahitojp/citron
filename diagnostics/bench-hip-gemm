@@ -1,0 +1,55 @@
+#!/usr/bin/env ruby
+# Standalone comparison, never used by the inference runtime. Pass the same
+# packed Q8_0 weights and synthetic Q8 activations to each backend.
+require 'tmpdir'
+require 'json'
+require_relative '../lib/citron/qwen4'
+require_relative '../lib/citron/native'
+abort "Usage: #{$0} MODEL.gguf [HIP_EXECUTABLE]" unless ARGV.size.between?(1,2)
+model = Citron::GGUF.new(ARGV.first)
+hip = ARGV[1] || 'build/bench-hip-gemm'
+vk = Citron::Compute
+$stdout.sync = true
+Dir.mktmpdir('citron-gemm') do |dir|
+  %w[blk.0.attn_qkv_gate blk.0.ssm_out blk.3.attn_q blk.0.ffn_down_shexp].each do |name|
+    tensor = model.tensors.fetch(name+'.weight')
+    k,n = tensor.dims
+    abort "Unsupported #{name}" unless tensor.type=='Q8_0' && k%512==0 && n%64==0 && (k*n)%1024==0
+    weights = Citron::Weights.row_size(tensor)*n
+    [256,8].each do |m|
+      rng = Random.new(42)
+      x = String.new(encoding:Encoding::BINARY)
+      (m*k/32).times do
+        codes = Array.new(32) { rng.rand(-127..127) }
+        x << [rng.rand(0.001..0.03),*codes,codes.sum].pack('ec32l<')
+      end
+      dst = weights+x.bytesize
+      size = m*n*4
+      vk.open(dst+size,'build/prepare.spv',profile_decode:true) do |ctx,mem|
+        shader = File.binread(m==256 ? 'build/qwen4_small_wmma.spv' : 'build/tile_prompt.spv')
+        if m==256
+          vk.check(vk.add_matrix_kernel(ctx,shader,shader.bytesize,0))
+        else
+          vk.check(vk.add_wave32_variant(ctx,shader,shader.bytesize,2,[40,0].pack('L2')))
+        end
+        File.open(model.path,'rb') { |io| Citron::Weights.load(io,tensor,mem,false,tile_words: :compact) }
+        mem[weights,x.bytesize] = x
+        File.binwrite(dir+'/in',mem[0,dst])
+        vk.check(vk.upload(ctx))
+        args = [0,weights/4,dst/4,k,0,0,0,0,0,n].pack('L*').ljust(64,"\0")
+        vk.record_grid(ctx,1,args,n/(m==256 ? 64 : 4),m==256 ? 4 : 1,1)
+        vk.output(ctx,dst,size)
+        vk.check(vk.finish(ctx))
+        buf = "\0"*8
+        times = Array.new(20) do
+          vk.check(vk.run(ctx))
+          raise 'missing timestamp' unless vk.last_times(ctx,buf,1)==1
+          buf.unpack1('d')
+        end.drop(5)
+        File.binwrite(dir+'/ref',mem[dst,size])
+        puts JSON.generate(backend:'vulkan',gpu:vk.device_name(ctx).to_s,m:m,k:k,n:n,median_ms:times.sort[7],samples:times)
+      end
+      abort 'HIP benchmark failed' unless system(hip,dir,m.to_s,k.to_s,n.to_s)
+    end
+  end
+end

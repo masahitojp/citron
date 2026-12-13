@@ -65,6 +65,7 @@ module Citron
       @keep_checkpoints = checkpoints
       @select_scratch = []
       @row_units = []
+      @mix_operands = {}
       super(*args, batch: batch, **kwargs)
       # Row units also define decode arithmetic shared with verification,
       # so they apply even when the FFN stays split for diagnostics.
@@ -184,8 +185,12 @@ module Citron
       if kernel.zero? && args.first==36 && (combined=@combined_norm[args[2]])
         return args + combined + @stream_prepares.fetch(args[2])[1,3]
       end
-      if kernel.zero? && args.first == 22 && (mix = @prefill_mix[args[2]])
-        return args + [mix.last]
+      if kernel.zero? && args.first == 22 && (mix = @mix_operands[args[3]])
+        # The fused mixer still reads down and normalized while it writes
+        # mixed and Q8. The unfused schedule alone lets these buffers alias.
+        down, unit = mix
+        extra = [down,unit.state[:qx],@prefill_mix[args[2]]&.last]
+        return args + extra.compact
       end
       if kernel.zero? && args.first == 31 && (grid = @pool_score_grids[args[1]])
         # Later score windows still read the queries after the first selector writes.
@@ -858,11 +863,13 @@ module Citron
         # the stream mix (qwen4_mix_q8); it also packs `mixed` when the next
         # projection's quantization follows immediately.
         up_weight = up.first
-        unit = row_unit(low_op, @dispatches.last) do |stride|
+        unit = row_unit(low_op, @dispatches.last) do |stride,rows|
           qx = unit.state[:qx] || 0
           params = [down,up_weight,normalized,mixed,stride.(down),stride.(normalized),stride.(mixed),qx,stride.(qx)]
-          [[prompt_kernel('qwen4_mix_q8'),64,params]]
+          shader = @mix_reuse && rows.between?(3,8) ? 'qwen4_mix_reuse' : 'qwen4_mix_q8'
+          [[prompt_kernel(shader),64,params]]
         end
+        @mix_operands[mixed] = [down,unit]
         @pack_after = [unit,mixed]
       end
       [mixed, view(down,rank)]

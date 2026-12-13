@@ -77,6 +77,17 @@ diagnostics/check-fast-ttft "$model" 4k-or-longer.txt "$draft_gguf"
 
 This checks first-token logits across the whole vocabulary, up to eight generated token IDs and cached prefix lengths. Timings include readback for the audit; use a streaming client for end-user TTFT. The comparison does not cover different graph warm-ups, models or drivers.
 
+#### DFlash2 attention regression check
+
+Set `CITRON_DFLASH2_ACTIVE_TILES=1` to try an experimental draft attention shader that skips empty history tiles and merges only the active part of its 2,048-token ring. This does not change the draft block size or the target context length. On the 890M, the forecast was faster but overall greedy decode throughput did not improve consistently. The original shader remains the default. Compare both shaders on the same GPU:
+
+```sh
+rake compile
+diagnostics/bench-dflash2-attention build/dflash2.spv > build/attention.jsonl
+```
+
+This compares all merged FP32 outputs bit for bit at widths 2, 4 and 8 using deterministic synthetic Q/K/V, including tile boundaries and ring wraparound. Timings are GPU medians for attention and merge in one draft layer, not end-to-end generation rates.
+
 #### DFlash2 decode on the 890M
 
 The verifier requests Wave32 for short multi-token projections on the Radeon 890M. Use `CITRON_VERIFY_WAVE32=0` to restore the driver's default subgroup selection. This is separate from the prefill tuning table. To compare both modes with the same greedy prompts, excluding prefill and first-token latency:
@@ -91,6 +102,14 @@ On the Radeon 890M, DFlash2 also shares MoE gate and up weights across positions
 
 ```sh
 diagnostics/bench-dflash2-decode --short-reuse "$model" "$draft_gguf" code.txt prose.txt
+```
+
+The fused Q8 stream mixer keeps its input and packed output buffers live together. On the 890M, the verifier schedules the same 32-channel chunk across adjacent tokens before moving to the next chunk (widths 3–8, short-width reuse enabled). This changes workgroup order, not quantization or reduction order. Set `CITRON_MIX_REUSE=0` to disable the reordering without disabling MoE reuse. The `--short-reuse` benchmark disables mixer reordering on both sides to isolate the MoE change. The standalone benchmark compares all FP32 and packed Q8 outputs on synthetic inputs. The decode comparison checks generated token IDs and uses the corrected buffer layout on both paths.
+
+```sh
+diagnostics/bench-qwen4-mix
+CITRON_DFLASH2_COST=890m-v2 CITRON_DFLASH2_LOOKUP=1 diagnostics/bench-dflash2-decode \
+  --mix-reuse --presence-penalty 0 "$model" "$draft_gguf" code.txt prose.txt
 ```
 
 For an experimental adaptive-window cost profile, start the CLI or server with `CITRON_DFLASH2_COST=890m`. It applies only to Radeon 890M with an eight-token DFlash2 block and adaptive decoding (`--temperature 0` by default for this benchmark). The initial costs predate short-width MoE reuse and use the equal-weight average of normalized per-width median round times on a 4K coding prompt and a Japanese prose prompt, with UD-Q4_K_XL and the Q8 drafter. The first 12 rounds still use the confidence cutoff, and measured timings continue updating the estimates. Unset the variable or use `default` to restore the original profile.
@@ -164,6 +183,34 @@ diagnostics/tune-vulkan "$model" prompt.txt
 The tuner measures batch 256 on the target model, excluding one warmup batch. It compares 64/128 dense matrix tiles and standard, paired-row and 64-thread expert dispatches per shape and format. Each candidate must match the default's full logits for four held-out tokens bit for bit. The tuner uses median GPU times, requires a per-shape win above 3%, and checks the combined schedule before replacing the table. This is a workload-specific check, not a guarantee for other inputs. `--batches 12` needs at least 3,076 tokens.
 
 New CLI and server processes automatically read `build/vulkan-tuning.json` for batch 256. The table is tied to the Vulkan device, driver, model header and shader binaries. Re-run after updates. Use `--output FILE` and `CITRON_VULKAN_TUNING=FILE` for a separate table, or `CITRON_VULKAN_TUNING=off` for a baseline. Use the same `--gpu INDEX` when tuning and running. This tunes prefill, not single-token decoding.
+
+#### Standalone HIP / Vulkan GEMM comparison (Radeon 890M)
+
+Optional diagnostic only; the server and CLI still use Vulkan. Build Citron normally first. With ROCm, hipBLASLt and their development headers installed:
+
+```sh
+hipcc -O3 --offload-arch=gfx1150 diagnostics/bench-hip-gemm.cpp -lhipblaslt -o build/bench-hip-gemm
+diagnostics/bench-hip-gemm "$model" > build/gemm.jsonl
+```
+
+Use a Qwen4 model with Q8_0 weights for the four measured projections. Run on a machine where Vulkan and HIP select the same 890M. The driver uses the actual compact weights and identical deterministic synthetic Q8 activations. It measures standalone, warm GPU dispatches (15 samples per mode), not end-to-end inference. M=256 uses Citron's 64-row WMMA tile; M=8 uses Wave32 `tile_prompt`. `hipblaslt` enumerates supported FP16-input / FP32-output algorithms with up to 32 MiB of workspace and selects by median GEMM time. `gemm_ms` excludes input conversion, `cached_weights_ms` expands only activations, `expand_both_ms` expands both inputs on every iteration. `candidate` is a device- and library-specific solution ID. `hip_q8` is a separate gfx1150 packed integer kernel for M=8. Differences are against Vulkan projection outputs, not final model logits. Transfers, backend synchronization between projections and post-processing are excluded. Different timing APIs and launch overhead especially affect small kernels.
+
+#### MoE bandwidth and HIP Gate/Up diagnostics (890M)
+
+```sh
+# Run sequentially. The stream test uses glslc and a 256 MiB source buffer.
+for i in 1 2 3 4 5; do diagnostics/bench-vulkan-bandwidth; done > build/bandwidth.jsonl
+CITRON_DFLASH2_COST=890m-v2 CITRON_DFLASH2_LOOKUP=1 diagnostics/profile-dflash2 --moe --repeats 1 "$model" "$draft_gguf" code.txt prose.txt > build/moe.jsonl
+diagnostics/report-moe build/moe.jsonl build/bandwidth.jsonl
+
+# Optional HIP comparison: supply a prompt with at least 264 tokens.
+hipcc -O3 -ffp-contract=off --offload-arch=gfx1150 diagnostics/bench-hip-moe.cpp -o build/bench-hip-moe
+diagnostics/bench-hip-moe "$model" code.txt > build/gate-up.jsonl
+```
+
+`--moe` adds per-layer expert ID readback only during GPU replay. It requires short-width expert reuse. The report compares unique compact weight bytes per GPU timestamp interval with the streaming read reference, not theoretical bandwidth or measured DRAM traffic. Repeated Down slots can hit cache. Timestamp intervals can overlap; live round times come from the uninstrumented reference. Width one is omitted.
+
+The standalone Gate/Up comparison targets the 40-layer UD-Q4_K_XL model. After a 256-token prefix, it captures router plans, quantized activations and intermediate outputs for widths 2, 4 and 8. It replays layers 7 and 31 with the selected experts packed contiguously, using both 512- and 256-thread variants. It checks each Vulkan output against the original and reports differences in HIP scales, codes and block sums. This does not compare the Down kernel or end-to-end generation. Each GPU timing is a median of 21 samples after five warmups; transfer and weight packing are excluded.
 
 ### Optional three-pass adapter
 

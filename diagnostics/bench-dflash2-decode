@@ -6,7 +6,7 @@ require_relative '../lib/citron/prompt_cache'
 # but rebuild the verifier when switching subgroup policy.
 $stdout.sync = true
 capacity, limit, repeats = 131_072, 256, 3
-compare_cost = compare_table = compare_reuse = false
+compare_cost = compare_table = compare_reuse = compare_mix = false
 presence = nil
 comparisons = []
 # Read the decoder's counters outside the timed section.
@@ -22,6 +22,7 @@ parser = OptionParser.new do |o|
   o.on('--context-size N', Integer) { |n| capacity = n }
   o.on('--max-output-tokens N', Integer) { |n| limit = n }
   o.on('--repeats N', Integer) { |n| repeats = n }
+  o.on('--mix-reuse', 'Compare Q8 stream mixer weight locality at widths 3–8') { compare_mix = true }
   o.on('--short-reuse', 'Compare MoE gate reuse at verifier widths 2 and 3') { compare_reuse = true }
   o.on('--cost', 'Compare the legacy 890M cost profile against default') { comparisons << '890m' }
   o.on('--adaptive', 'Compare calibrated 890M windows against default') { comparisons << '890m-v2' }
@@ -31,7 +32,10 @@ parser = OptionParser.new do |o|
   o.on('--decode-table', 'Compare the current verifier tuning table against Wave32') { compare_table = true }
 end
 parser.parse!
-abort 'Choose one comparison' if comparisons.size+[compare_table,compare_reuse].count(true) > 1
+abort 'Choose one comparison' if comparisons.size+[compare_table,compare_reuse,compare_mix].count(true) > 1
+abort 'Requires short-width reuse' if compare_mix && ENV['CITRON_SHORT_REUSE']=='0'
+# Keep the mixer unchanged when isolating the short-width MoE kernels.
+ENV['CITRON_MIX_REUSE'] = '0' if compare_reuse
 compare_cost = comparisons.first
 feature = %w[branch variable].include?(compare_cost)
 if feature
@@ -47,10 +51,11 @@ table = ENV.fetch('CITRON_DECODE_TUNING',Citron::VulkanTuning::DECODE_PATH)
 if compare_table
   ENV.delete('CITRON_VERIFY_WAVE32')
   abort 'No matching decode table' unless Citron::VulkanTuning.load_decode(model,nil,256)&.any?
-elsif !compare_cost && !compare_reuse
+elsif !compare_cost && !compare_reuse && !compare_mix
   ENV['CITRON_DECODE_TUNING'] = 'off'
 end
-label = if compare_reuse then 'short_reuse'
+label = if compare_mix then 'mix_reuse'
+        elsif compare_reuse then 'short_reuse'
         elsif compare_table then 'table'
         elsif feature then compare_cost
         elsif compare_cost then 'cost'
@@ -66,7 +71,9 @@ begin
   end
   reference = {}
   (compare_cost ? [nil] : %w[0 1]).each do |wave|
-    if compare_reuse
+    if compare_mix
+      ENV['CITRON_MIX_REUSE'] = wave
+    elsif compare_reuse
       ENV['CITRON_SHORT_REUSE'] = wave
     elsif compare_table
       ENV['CITRON_DECODE_TUNING'] = wave == '0' ? 'off' : table
