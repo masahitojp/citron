@@ -1,0 +1,48 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_clustered : require
+layout(local_size_x=128) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params { uint a,qx,outv,tables,cols,l1; } p;
+#include "tile_dot.glsl"
+
+// Each Q6 code with upper nibble h lies in [4*h-32,4*h-29]. Compute
+// twice its midpoint as an integer (8*h-61), using the exact same signed
+// FP16-rounded factors as the full head. Each residual is at most 1.5.
+void main() {
+    uint row=gl_WorkGroupID.x*4+gl_LocalInvocationIndex/32, lane=gl_LocalInvocationIndex%32;
+    vec2 result[TOKEN_TILE];
+    [[unroll]] for(uint t=0;t<TOKEN_TILE;t++) result[t]=vec2(0);
+    for(uint r=0;r<2;r++) {
+        uint tile=p.a+(row*2+r)*146, meta=tile+128;
+        uint scales=w[meta+lane/2]>>(16*(lane%2));
+        float d=unpackHalf2x16(w[meta+16+lane/16]>>(16*((lane/8)%2))).x;
+        vec2 factors=half_round(d*vec2(bitfieldExtract(int(scales),0,8),bitfieldExtract(int(scales),8,8)));
+        int c[8];
+        [[unroll]] for(uint j=0;j<8;j++) {
+            uint hi=(w[tile+lane+32*(j/2)]>>(4*(j%2)))&0x0f0f0f0fu;
+            uint v=(hi<<3)|0x03030303u;
+            c[j]=int(((v|0x80808080u)-0x40404040u)^0x80808080u);
+        }
+        [[unroll]] for(uint t=0;t<TOKEN_TILE;t++) {
+            uint block=t*64+r*32+lane,q=p.qx+block*10;
+            ivec2 sums=ivec2(0);
+            [[unroll]] for(uint j=0;j<8;j++) sums[j/4]+=dotPacked4x8EXT(c[j],int(w[q+1+j]));
+            uint a=w[p.l1+block];
+            vec2 l1=vec2(a&65535u,a>>16);
+            result[t]+=uintBitsToFloat(w[q])*vec2(dot(factors,vec2(sums)),dot(abs(factors),l1));
+        }
+    }
+    [[unroll]] for(uint t=0;t<TOKEN_TILE;t++) {
+        vec2 v=subgroupClusteredAdd(result[t],32);
+        if(lane==0) {
+            // Weighted L1 also bounds FP32 rounding: both dots have codes
+            // <=32 in magnitude and fewer than 64 serial rounding steps.
+            // 2*32*64*2^-24 < 0.001. Keep an absolute floor near zero.
+            uint outp=p.outv+2*(t*248320+row);
+            w[outp]=floatBitsToUint(v.x*0.5);
+            w[outp+1]=floatBitsToUint(v.x*0.5+v.y*1.501+1e-6);
+        }
+    }
+}

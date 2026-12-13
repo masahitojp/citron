@@ -1,0 +1,39 @@
+#!/usr/bin/env ruby
+# Aggregate the non-overlapping intervals recorded by profile-dflash2 --trunk.
+require 'json'
+abort "Usage: #{$0} TRACE.jsonl [...]" if ARGV.empty?
+
+def category(label)
+  case label
+  when 'qwen4_ffn_reuse_gate','qwen4_gate256','qwen4_ffn_gate' then 'GateUp'
+  when /^qwen4_(ffn|dual).*_down\z/ then 'Down'
+  when 'qwen4_ffn_verify_input','qwen4_router_packed','qwen4_ffn_plan' then 'Route'
+  when /^dense:attn_qkv/ then 'QKV'
+  when /^dense:hc_/,/^qwen4_mix_/ then 'Mixer'
+  when /^dense:/ then 'Dense'
+  when /^qwen4_dual/ then 'Adapter'
+  when /delta/ then 'Delta'
+  when /^qwen4_sparse/,/^qwen4_select/,'op13' then 'Sparse'
+  when 'gap' then 'Gap'
+  else 'Other'
+  end
+end
+
+ARGV.each do |file|
+  replay = File.foreach(file).map { |line| JSON.parse(line) }.select { |t| t.fetch('replay') }
+  rows = replay.flat_map { |t| t.fetch('rows') }.reject { |r| r.fetch('width')==1 }
+  abort "#{file}: expected --trunk replay for widths 2..8" if rows.empty? || !rows.all? { |r| r.key?('trunk') }
+  puts "#{file}: mean GPU ms per verified block, excluding the output head and width 1"
+  keys = %w[GateUp Down Route QKV Dense Mixer Adapter Delta Sparse Other Gap]
+  puts 'width rounds '+keys.map { |key| '%8s'%key }.join+'   Total'
+  rows.group_by { |r| r['width'] }.sort.push(['all',rows]).each do |width,blocks|
+    totals = Hash.new(0.0)
+    blocks.each do |r|
+      trace = r.fetch('trunk')
+      stages = trace.fetch('stages_ms')
+      abort 'inconsistent timing data' if (stages.values.sum-trace.fetch('span_ms')).abs>1e-6
+      stages.each { |label,ms| totals[category(label)]+=ms }
+    end
+    puts '%5s %6d '%[width,blocks.size]+(keys.map { |k| totals[k] }+[totals.values.sum]).map { |ms| '%8.2f'%(ms/blocks.size) }.join
+  end
+end

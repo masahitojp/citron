@@ -112,7 +112,12 @@ module Citron
     end
 
     def schedule_projection(kernel,groups,args)
-      if kernel == @dual_kernel && @batch >= 32 && @batch%4 == 0 && args[0].between?(1,4)
+      return super unless kernel == @dual_kernel && args[0].between?(1,4)
+      if @dual_verify && @saving_prefix && @batch.between?(2,8)
+        params = args.dup
+        params[11] = @batch
+        @prompt_dispatches << [prompt_kernel('qwen4_dual_verify'),params.pack('L16'),groups,(@batch+3)/4]
+      elsif @batch >= 32 && @batch%4 == 0
         @prompt_dispatches << [prompt_kernel('qwen4_dual_tiled'),args.pack('L16'),groups,@batch/4]
       else
         super

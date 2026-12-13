@@ -1,0 +1,16 @@
+#version 460
+// Once per resident head: split the upper four bits out of compact Q6_K.
+// A 1024-weight tile retains the original 16 signed scales and FP16 d per
+// 256 weights. Keep the original Q6_K projection for refinement and audits.
+layout(local_size_x=32) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params { uint src,dst; } p;
+void main() {
+    uint tile=gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x;
+    uint lane=gl_LocalInvocationIndex, src=p.src+tile*210, dst=p.dst+tile*146;
+    for(uint i=0;i<4;i++) {
+        uint lo=w[src+lane+32*i], hi=w[src+128+lane+32*(i/2)]>>(4*(i%2));
+        w[dst+lane+32*i]=((lo>>2)&0x33333333u)|((hi&0x03030303u)<<2)|((hi&0x0c0c0c0cu)<<4);
+    }
+    if(lane<18) w[dst+128+lane]=w[src+192+lane];
+}

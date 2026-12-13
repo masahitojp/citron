@@ -44,6 +44,29 @@ static VALUE fp16_row(VALUE self, VALUE src, VALUE dest, VALUE count) {
     return Qnil;
 }
 
+/* Pair lanes i and i+32 without rounding. Return nil if a single FP32
+ * value cannot be represented exactly (including subnormals and zeros). */
+static VALUE pack_router(VALUE self, VALUE src) {
+    Check_Type(src, T_STRING);
+    long bytes = RSTRING_LEN(src);
+    if (!bytes || bytes % 256) rb_raise(rb_eArgError, "incomplete router row");
+    VALUE out = rb_str_new(NULL, bytes / 2);
+    const char *input = RSTRING_PTR(src);
+    char *output = RSTRING_PTR(out);
+    uint32_t low = 0;
+    for (long i = 0; i < bytes; i += 256) {
+        for (int j = 0; j < 128; j += 4) {
+            uint32_t a, b;
+            memcpy(&a, input + i + j, 4);
+            memcpy(&b, input + i + j + 128, 4);
+            low |= a | b;
+            uint32_t pair = (a >> 16) | (b & 0xffff0000u);
+            memcpy(output + i / 2 + j, &pair, 4);
+        }
+    }
+    return (low & 65535) ? Qnil : out;
+}
+
 static VALUE bf16_planes(VALUE self, VALUE src, VALUE dest, VALUE count) {
     unsigned n = NUM2UINT(count);
     if (n % 1024) rb_raise(rb_eArgError, "incomplete BF16 tile");
@@ -106,6 +129,7 @@ void citron_init_weights(VALUE citron) {
     rb_define_singleton_method(mod, "dequantize", dequantize, 4);
     rb_define_singleton_method(mod, "ggml_fp32_to_fp16_row", fp16_row, 3);
     rb_define_singleton_method(mod, "bf16_planes", bf16_planes, 3);
+    rb_define_singleton_method(mod, "pack_router", pack_router, 1);
     rb_define_singleton_method(mod, "compact_tiles", compact, 5);
     rb_define_singleton_method(mod, "map_weights", map, 2);
     rb_define_singleton_method(mod, "unmap_weights", unmap, 1);

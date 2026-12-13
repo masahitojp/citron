@@ -18,7 +18,11 @@ module Citron
 
     def self.signature(model, gpu_index, decode: false)
       name, id, driver, uuid = Compute.tuning_device(gpu_index)
-      binaries = (decode ? DECODE_SHADERS : SHADERS).map { |shader| Digest::SHA256.file(File.join(BUILD, "#{shader}.spv")).hexdigest }
+      shaders = decode ? DECODE_SHADERS : SHADERS
+      if decode && ENV['CITRON_VERIFY_FIXED']=='1' && ENV['CITRON_SHORT_REUSE']!='0'
+        shaders += %w[qwen4_verify3 qwen4_verify5 qwen4_verify6 qwen4_verify7]
+      end
+      binaries = shaders.map { |shader| Digest::SHA256.file(File.join(BUILD, "#{shader}.spv")).hexdigest }
       {'version'=>1, 'gpu'=>name, 'device_id'=>id, 'driver'=>driver, 'pipeline_uuid'=>uuid.unpack1('H*'),
        'batch'=>(decode ? 'verify' : 256), 'model_header'=>Digest::SHA256.hexdigest(File.binread(model.path, model.data_offset)),
        'shaders'=>Digest::SHA256.hexdigest(binaries.join)}

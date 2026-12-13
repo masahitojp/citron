@@ -1,0 +1,27 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+// One 890M wave replaces the first 256-element sort for greedy output.
+// Keep the same intermediate (token ID, logit bits) pairs and stride.
+layout(local_size_x=32) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params { uint src,dst,src_stride,dst_stride; } p;
+void main() {
+    uint lane=gl_LocalInvocationIndex, group=gl_WorkGroupID.x, row=gl_WorkGroupID.y;
+    uint base=p.src+row*p.src_stride+group*256;
+    float best=-1.0/0.0;
+    uint index=lane;
+    [[unroll]] for(uint i=0;i<8;i++) {
+        uint j=i*32+lane;
+        float v=uintBitsToFloat(w[base+j]);
+        if(v>best) { best=v; index=j; }
+    }
+    float peak=subgroupMax(best);
+    uint winner=subgroupMin(best==peak ? index : 0xffffffffu);
+    // Only the winning lane writes. Preserve the original signed zero on ties.
+    if(index==winner) {
+        uint outp=p.dst+row*p.dst_stride+2*group;
+        w[outp]=group*256+index;
+        w[outp+1]=floatBitsToUint(best);
+    }
+}

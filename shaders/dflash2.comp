@@ -13,7 +13,11 @@ layout(push_constant) uniform Params {
 float readf(uint i) { return uintBitsToFloat(w[i]); }
 void put(uint i,float v) { w[i]=floatBitsToUint(v); }
 uint lane=gl_LocalInvocationIndex, group=gl_WorkGroupID.x, row=gl_WorkGroupID.y;
+#ifdef GROUPED_KV
+shared float partial[128], scores[256];
+#else
 shared float partial[128], scores[64];
+#endif
 float reduce_sum(float x) {
     float v=subgroupAdd(x);
     if(subgroupElect()) partial[gl_SubgroupID]=v;
@@ -60,6 +64,9 @@ uint attention_length(uint params,uint end) {
     return min(2048u,end-w[params+2]);
 }
 #endif
+#ifdef GROUPED_KV
+#include "dflash2_grouped.glsl"
+#else
 // Score 32 keys per tile. Each subgroup divides one 128-channel head
 // across its lanes, then the workgroup accumulates the tile's weighted V.
 void attention() {
@@ -150,6 +157,7 @@ void merge_attention() {
     for(uint i=0;i<count;i++) if(scores[i]>0) v+=scores[i]*readf(base+i*130+2+lane);
     put(p.outv+(row*16+group)*128+lane,v*partial[0]);
 }
+#endif
 vec2 bf(uint word) { return uintBitsToFloat(uvec2(word<<16,word&0xffff0000u)); }
 void selector() {
     uint pred=group/16,succ=group%16, pos=row+1;

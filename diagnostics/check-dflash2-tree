@@ -9,8 +9,19 @@ module AuditForkHead
     super.map { |addr,n| [addr,addr==@raw_logits ? n*8 : n] }
   end
 
+  def build_bounded_head
+    # Keep the original projection for all-row diagnostics. Bounded selection
+    # only materializes the winning (ID, score) pair in a normal submission.
+    @audit_rows = @verify.transform_values { |_,_,ops| ops[-4] }
+    super
+  end
+
   def record_aux_outputs(ctx,width)
     super
+    if @pack_head && width.between?(2,8)
+      kernel,params,groups,n = @audit_rows.fetch(width)
+      record_grid(ctx,kernel,params,groups,n)
+    end
     Compute.output(ctx,@raw_logits*4,width*@vocab_size*4) if @raw_logits && width<=8
   end
 end
@@ -62,22 +73,26 @@ begin
               snap = v.snapshot
               block = ids.rotate(width*depth).first(width)
               refs = []
+              winners = []
               depth.times do |i|
-                top = v.step(block[i]).unpack1('L')
+                winners << v.step(block[i])
+                top = winners.last.unpack1('L')
                 refs << read.call(0)
                 block[i+1] = top
               end
               top = block[depth]
               block[main] = top
               block[side ? depth : main] = top==marker ? 33 : marker
-              (depth...main).each { |i| v.step(block[i]); refs << read.call(0) }
+              (depth...main).each { |i| winners << v.step(block[i]); refs << read.call(0) }
               v.rewind(pos,snap)
               block.first(depth).each { |id| v.step(id) }
-              block.last(n).each { |id| v.step(id); refs << read.call(0) }
+              block.last(n).each { |id| winners << v.step(id); refs << read.call(0) }
               v.rewind(pos,snap)
               rows,hit = v.verify_fork(block,depth,n)
               where = "loop=#{passes} width=#{width} depth=#{depth} side=#{side} length=#{n}"
               abort "wrong path #{where}" unless hit==side && rows.size==(side ? depth+n : main)
+              expected = side ? winners.first(depth)+winners.last(n) : winners.first(main)
+              abort "wrong greedy winners #{where}" unless rows==expected
               width.times { |j| abort "wrong logits #{where} row #{j}" unless refs[j]==read.call(j) }
               keep = side ? depth+retained : (depth.odd? ? main : depth)
               v.commit(keep,defer:true)

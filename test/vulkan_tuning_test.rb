@@ -12,7 +12,7 @@ class VulkanTuningTest < Minitest::Test
       assert_equal :add_variant, graph.send(:variant_loader, 'tile_prompt')
     end
     Citron::Compute.stub(:device_name, 'AMD Radeon 890M Graphics (RADV STRIX1)') do
-      %w[tile_prompt qwen4_verify2 qwen4_verify4 qwen4_verify_partial].each do |name|
+      Citron::Qwen4::VERIFY_PROJECTIONS.each do |name|
         assert_equal :add_wave32_variant, graph.send(:variant_loader, name)
       end
       assert_equal :add_variant, graph.send(:variant_loader, 'qwen4_expert_tile8')

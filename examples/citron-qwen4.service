@@ -1,0 +1,32 @@
+# Example systemd --user service for Radeon 890M. Adjust both checkout
+# paths and the three model paths before installing under ~/.config/systemd/user/.
+# For single-pass only, remove the --loop2 line. The default is one pass
+# even with the adapter loaded; send loop_passes: 2 for a second pass.
+[Unit]
+Description=Citron Qwen4 with DFlash2 on Radeon 890M
+
+[Service]
+Type=simple
+WorkingDirectory=%h/src/citron
+Environment=CITRON_FAST_TTFT=1
+Environment=CITRON_DFLASH2_COST=890m-v2
+Environment=CITRON_DFLASH2_LOOKUP=1
+Environment=CITRON_DFLASH2_BYPASS=1
+Environment=CITRON_DFLASH2_ACTIVE_TILES=grouped
+Environment=CITRON_EDIT_CACHE=1
+Environment=CITRON_VERIFY_TOP1=bounded
+Environment=CITRON_PACK_ROUTER=1
+ExecStart=%h/src/citron/bin/citron \
+  --listen 127.0.0.1:8090 \
+  --model %h/models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+  --draft %h/models/draft-q8.gguf \
+  --loop2 %h/models/Qwen4-35B-A3B-Loop.safetensors \
+  --context-size 65536 \
+  --reasoning low --temperature 0 --presence-penalty 0 \
+  --cache-sessions 2 --cache-ram 1536
+KillSignal=SIGINT
+TimeoutStopSec=30
+Nice=5
+
+[Install]
+WantedBy=default.target

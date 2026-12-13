@@ -1,0 +1,67 @@
+#!/usr/bin/env ruby
+# Compare the complete router logits, quantized activations and block sums
+# for all verifier widths. Each sample streams every eligible layer once.
+require_relative '../lib/citron/qwen4'
+require 'json'
+
+vk = Citron::Compute
+abort 'Usage: bench-qwen4-router MODEL' unless ARGV.size==1
+abort 'Expected Radeon 890M' unless vk.probe_gpu(nil).include?('Radeon 890M')
+model = Citron::GGUF.new(ARGV.first)
+routers = File.open(model.path,'rb') do |io|
+  40.times.filter_map do |layer|
+    a,b = %w[gate_inp gate_inp_shexp].map { |s| model.tensors.fetch("blk.#{layer}.ffn_#{s}.weight") }
+    next unless a.type=='F32' && a.dims==[2048,256] && b.type=='F32' && b.dims==[2048]
+    raw = io.pread(256*2048*4,a.offset) + io.pread(2048*4,b.offset)
+    abort 'Short router read' unless raw.bytesize==257*2048*4
+    packed = Citron::Weights.pack_router(raw)
+    [raw,packed] if packed
+  end
+end
+n = routers.size
+abort 'No exactly packable layers' if n.zero?
+stride = 257*2048
+raw = 8*2048
+packed = raw+n*stride
+output = packed+n*stride/2
+widths = (2..8).to_a
+words = widths.sum*n*(257+640)
+dir = File.expand_path('../build',__dir__)
+rng = Random.new(42)
+vk.open(4*(output+2*words),"#{dir}/prepare.spv",profile_decode:true) do |ctx,mem|
+  %w[qwen4_ffn_verify_input qwen4_router_packed].each do |name|
+    code = File.binread("#{dir}/#{name}.spv")
+    vk.check(vk.add_wave32_variant(ctx,code,code.bytesize,2,[0,0].pack('L2')))
+  end
+  mem[0,raw*4] = Array.new(raw) { rng.rand(-1.0..1.0) }.pack('e*')
+  routers.each_with_index do |(a,b),i|
+    mem[4*(raw+stride*i),a.bytesize] = a
+    mem[4*(packed+stride/2*i),b.bytesize] = b
+  end
+  vk.check(vk.upload(ctx))
+  offset = 0
+  widths.each do |width|
+    2.times do |k|
+      n.times do |i|
+        dest = output+words*k+offset+i*width*(257+640)
+        src = k.zero? ? raw+stride*i : packed+stride/2*i
+        args = [0,src,src+256*2048,dest,dest+257*width,2048,width].pack('L*').ljust(64,"\0")
+        vk.record_grid(ctx,k+1,args,321,(width+3)/4,1)
+      end
+    end
+    offset += n*width*(257+640)
+  end
+  vk.output(ctx,output*4,2*words*4)
+  vk.check(vk.finish(ctx))
+  count = 2*n*widths.size
+  buf = "\0"*(8*count)
+  samples = Array.new(17) do
+    vk.check(vk.run(ctx))
+    abort 'Missing timestamps' unless vk.last_times(ctx,buf,count)==count
+    abort 'Different router outputs' unless mem[output*4,words*4]==mem[(output+words)*4,words*4]
+    buf.unpack('d*').each_slice(n).map(&:sum)
+  end
+  samples.drop(4).transpose.each_slice(2).with_index do |(a,b),i|
+    puts JSON.generate(width:widths[i],layers:n,original_ms:a.sort[6],packed_ms:b.sort[6])
+  end
+end

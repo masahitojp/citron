@@ -7,7 +7,7 @@ require_relative '../lib/citron/prompt_cache'
 
 module TraceRounds
   class << self
-    attr_accessor :rows, :replay
+    attr_accessor :rows, :replay, :pipeline
     def now = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond)
 
     def summary(result)
@@ -53,9 +53,14 @@ module TraceRounds
       row = TraceRounds.rows.last
       row[:verify_ms] = TraceRounds.now - start
       row[:block] = ids.dup
-      if TraceRounds.replay && ids.size > 1
+      row[:width] = ids.size
+      if TraceRounds.replay && !TraceRounds.pipeline && ids.size > 1
         row[:gpu_ms] = verification_times(ids.size)
         raise 'missing GPU timestamps' if row[:gpu_ms].empty?
+        if defined?(VerifierTrace)
+          groups = @active[0...-1].flat_map { |graph,ctx,_| graph.verifier_groups(ctx,ids.size) }
+          row[:trunk] = VerifierTrace.account(groups)
+        end
         if defined?(MoECapture)
           totals = Hash.new(0)
           @active.each do |graph,_,arena|
@@ -104,15 +109,27 @@ Citron::DFlash2::AdaptiveWindow.prepend(TraceRounds::Window)
 
 $stdout.sync = true
 capacity, limit, repeats, gpu, moe = 65_536, 256, 3, false, false
+adapter = forecast = nil
 parser = OptionParser.new do |o|
   o.banner = "Usage: #{$0} [options] MODEL.gguf DRAFT.gguf PROMPT.txt [...] > trace.jsonl"
   o.on('--context-size N',Integer) { |n| capacity=n }
   o.on('--max-output-tokens N',Integer) { |n| limit=n }
   o.on('--repeats N',Integer) { |n| repeats=n }
+  o.on('--loop2 FILE','Profile two passes using the dual-coda adapter') { |file| adapter=Citron::DualCoda.new(file) }
+  o.on('--pipeline','Replay with GPU sequence boundaries and host submit/wait timing') { TraceRounds.pipeline=true }
+  o.on('--forecast','Replay with draft forecast dispatch timings (includes --pipeline)') { forecast=TraceRounds.pipeline=true }
   o.on('--gpu-replay','Replay first run per prompt with verifier timestamps') { gpu=true }
+  o.on('--trunk','Attribute trunk replay intervals once per barrier group') do
+    require_relative 'verifier_trace'
+    Citron::Qwen4VerifierGraph.prepend(VerifierTrace)
+    gpu=true
+  end
   o.on('--moe','Capture expert reuse and compact weight bytes on GPU replay (890M)') { moe=gpu=true }
 end
 parser.parse!
+abort 'Use --pipeline separately from --gpu-replay/--moe/--trunk' if TraceRounds.pipeline && gpu
+abort 'Loop 2 requires context <=65536' if adapter && capacity>65_536
+require_relative 'pipeline_trace' if TraceRounds.pipeline
 abort 'GPU replay does not timestamp fork schedules; unset CITRON_DFLASH2_TREE' if gpu && %w[1 dynamic multi].include?(ENV['CITRON_DFLASH2_TREE'])
 abort parser.to_s unless ARGV.size>=3 && repeats.positive? && limit>1
 path,draft,*files=ARGV
@@ -131,24 +148,42 @@ begin
   ENV.delete('CITRON_PROFILE_PROMPT')
   ENV.delete('CITRON_PROFILE_DRAFT')
   mismatches = 0
-  [false,true].first(gpu ? 2 : 1).each do |replay|
-    ENV['CITRON_PROFILE_VERIFY_WIDTH'] = replay ? 'all' : nil
+  [false,true].first(gpu || TraceRounds.pipeline ? 2 : 1).each do |replay|
+    ENV['CITRON_PROFILE_VERIFY_WIDTH'] = replay && gpu ? 'all' : nil
+    ENV['CITRON_PROFILE_SEQUENCE'] = replay && TraceRounds.pipeline ? '1' : nil
+    if replay && forecast
+      ENV['CITRON_PROFILE_DRAFT']='1'
+      require_relative 'forecast_trace'
+      Citron::DraftGraph.prepend(ForecastTrace)
+    end
     if replay && moe
       require_relative 'moe_capture'
       Citron::Qwen4VerifierGraph.prepend(MoECapture)
     end
-    cache=Citron::PromptCache.new(model,vocab,capacity,draft:draft,sessions:1)
+    cache=Citron::PromptCache.new(model,vocab,capacity,draft:draft,sessions:1,looped:adapter)
     begin
       inputs.each_with_index do |(file,ids),index|
         (replay ? 1 : repeats).times do |i|
           TraceRounds.rows=[]
           TraceRounds.replay=replay ? references.fetch(index)[:rows] : nil
           output=[]
-          first=last=nil
-          cache.generate(ids,limit,sampling:sampling,seed:42,reuse:true) do |token|
+          first=last=stats=cpu=nil
+          cache.generate(ids,limit,sampling:sampling,seed:42,reuse:true,loop_passes:adapter ? 2 : 1) do |token|
             last=TraceRounds.now
+            if !first && TraceRounds.pipeline
+              cpu = PipelineTrace.cpu_ticks
+              stats = [GC.total_time,GC.count,GC.stat(:total_allocated_objects),Process.clock_gettime(Process::CLOCK_THREAD_CPUTIME_ID)]
+            end
             first ||= last
             output << token
+          end
+          if stats
+            counters = {gc_ms:(GC.total_time-stats[0])/1e6,gc_count:GC.count-stats[1],
+                        allocated:GC.stat(:total_allocated_objects)-stats[2],
+                        thread_ms:1000*(Process.clock_gettime(Process::CLOCK_THREAD_CPUTIME_ID)-stats[3])}
+            if cpu && (ticks = PipelineTrace.cpu_ticks) && ticks[0]>cpu[0]
+              counters[:cpu_busy] = 1.0-(ticks[1]-cpu[1]).fdiv(ticks[0]-cpu[0])
+            end
           end
           rows=TraceRounds.rows
           abort "#{file}: no decoding rounds" if rows.empty? || output.size<2
@@ -156,7 +191,8 @@ begin
           if replay
             expected=TraceRounds.replay
             mismatch=(0...[rows.size,expected.size].max).find do |j|
-              rows[j]&.values_at(:block,:accepted) != expected[j]&.values_at(:block,:accepted)
+              rows[j]&.values_at(:block,:accepted,:depth,:side_rows,:side_hit,:bypass,:raw) !=
+                expected[j]&.values_at(:block,:accepted,:depth,:side_rows,:side_hit,:bypass,:raw)
             end
             if mismatch || digest!=references[index][:digest]
               warn "#{file}: discarding divergent replay at #{mismatch ? "round #{mismatch+1}" : 'output digest'}"
@@ -164,13 +200,15 @@ begin
               next
             end
           end
+          abort "#{file}: generated IDs changed" if references[index] && references[index][:digest]!=digest
           references[index] ||= {rows:rows,digest:digest}
           result={file:file,run:i+1,input:ids.size,output:output.size,sha256:digest,replay:replay,rows:rows}
+          result.merge!(counters,passes:adapter ? 2 : 1,pipeline:true) if TraceRounds.pipeline
           unless replay
             result[:decode_ms]=last-first
             result[:tokens_s]=(output.size-1)*1000/(last-first)
           end
-          puts JSON.generate(result.merge(rows:rows.map { |r| r.except(:block) }))
+          puts JSON.generate(result.merge(rows:rows.map { |r| r.except(:block,:raw) }))
           warn "#{file} #{TraceRounds.summary(result)}: #{rows.size} rounds"
         end
       end

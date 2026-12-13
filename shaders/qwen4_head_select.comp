@@ -1,0 +1,84 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x=32) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params { uint a,qx,outv,tables,cols,bounds,scratch,threshold,l1; } p;
+#include "tile_dot.glsl"
+uint lane=gl_LocalInvocationIndex, token=gl_WorkGroupID.y;
+
+// Reproduce tile_matvec's Q6_K dot, including the two blocks per lane
+// and the 32-lane reduction. Each call is uniform across the wave.
+float exact_score(uint id) {
+    float s=0;
+    for(uint i=lane;i<64;i+=32) {
+        uint q=p.qx+token*640+i*10;
+        QuantBlock b;
+        load_quant_block(p.a,G_Q6,id*64+i,b);
+        s+=quant_dot(b,G_Q6,q,uintBitsToFloat(w[q]));
+    }
+    return subgroupClusteredAdd(s,32);
+}
+
+void main() {
+    uint group=gl_WorkGroupID.x;
+#if MODE==0
+    // L1 of the two signed 16-channel Q8 activation groups, once per block.
+    uint block=token*64+group*32+lane;
+    uvec2 sums=uvec2(0);
+    [[unroll]] for(uint j=0;j<8;j++) {
+        int codes=int(w[p.qx+10*block+1+j]);
+        [[unroll]] for(int i=0;i<4;i++) sums[j/4]+=uint(abs(bitfieldExtract(codes,8*i,8)));
+    }
+    w[p.l1+block]=sums.x|(sums.y<<16);
+#else
+    uint base=p.bounds+2*(248320*token+256*group);
+    float best=-1.0/0.0;
+    uint id=0xffffffffu;
+#if MODE==1
+    // The midpoint only selects a seed, never an output.
+    [[unroll]] for(uint i=0;i<8;i++) {
+        uint j=lane+32*i;
+        float v=uintBitsToFloat(w[base+2*j]);
+        if(v>best) { best=v; id=group*256+j; }
+    }
+#elif MODE==3
+    float threshold=uintBitsToFloat(w[p.threshold+token]);
+    [[unroll]] for(uint i=0;i<8;i++) {
+        uint j=lane+32*i;
+        float upper=uintBitsToFloat(w[base+2*j+1]);
+        uint mask=subgroupBallot(upper>=threshold).x;
+        // Increasing token ID: an equal score cannot displace an earlier ID.
+        while(mask!=0) {
+            uint k=group*256+i*32+findLSB(mask);
+            mask&=mask-1;
+            float score=exact_score(k);
+            if(score>best) { best=score; id=k; }
+        }
+    }
+#else
+    for(uint i=lane;i<970;i+=32) {
+        uint k=p.scratch+2*(970*token+i);
+        float v=uintBitsToFloat(w[k+1]);
+        if(v>best || (v==best && w[k]<id)) { best=v; id=w[k]; }
+    }
+#endif
+#if MODE!=3
+    float peak=subgroupMax(best);
+    id=subgroupMin(best==peak?id:0xffffffffu);
+    best=peak;
+#endif
+#if MODE==2
+    // Any exact seed score is a lower bound on the maximum. The seed is
+    // included in the refinement, along with all possible ties.
+    float v=exact_score(id<248320 ? id : 0);
+    if(lane==0) w[p.threshold+token]=floatBitsToUint(v);
+#else
+    uint dest=MODE==4 ? p.outv+2*token : p.scratch+2*(970*token+group);
+    if(lane==0) { w[dest]=id; w[dest+1]=floatBitsToUint(best); }
+#endif
+#endif
+}

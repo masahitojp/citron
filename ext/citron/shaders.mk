@@ -37,12 +37,13 @@ all: build/attention_tile_prompt.spv build/prepare_prompt.spv
 build/%_prompt.spv: shaders/%.comp shaders/token_dispatch.glsl | build
 	glslc --target-env=vulkan1.3 -DPROMPT -O $< -o $@
 
-all: build/tile_prompt.spv build/qwen4_verify2.spv build/qwen4_verify4.spv build/qwen4_verify_partial.spv
+VERIFY_TILES = $(foreach n,2 3 4 5 6 7,build/qwen4_verify$(n).spv)
+all: build/tile_prompt.spv $(VERIFY_TILES) build/qwen4_verify_partial.spv
 
 build/qwen4_verify_partial.spv: shaders/tile_matvec.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
 	glslc --target-env=vulkan1.3 -DTOKEN_TILE=8 -DPARTIAL_WINDOW -O $< -o $@
 
-build/qwen4_verify2.spv build/qwen4_verify4.spv: build/qwen4_verify%.spv: shaders/tile_matvec.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
+$(VERIFY_TILES): build/qwen4_verify%.spv: shaders/tile_matvec.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
 	glslc --target-env=vulkan1.3 -DTOKEN_TILE=$* -O $< -o $@
 
 build/tile_prompt.spv: shaders/tile_matvec.comp | build
@@ -86,7 +87,21 @@ build/dflash2_head%.spv: shaders/tile_matvec.comp shaders/tile_dot.glsl shaders/
 build/dflash2_features.spv build/dflash2_top16.spv: build/%.spv: shaders/%.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
 
-all: build/dflash2_active.spv
+all: build/dflash2_active.spv build/dflash2_grouped.spv build/qwen4_top1.spv
+
+all: build/qwen4_head_pack.spv $(foreach n,2 3 4 5 6 7 8,build/qwen4_head_bounds$(n).spv) $(foreach n,0 1 2 3 4,build/qwen4_head_select$(n).spv)
+
+build/qwen4_head_bounds%.spv: shaders/qwen4_head_bounds.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
+	glslc --target-env=vulkan1.3 -DTOKEN_TILE=$* -O $< -o $@
+
+build/qwen4_head_select%.spv: shaders/qwen4_head_select.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
+	glslc --target-env=vulkan1.3 -DMODE=$* -O $< -o $@
+
+build/qwen4_top1.spv build/qwen4_head_pack.spv: build/%.spv: shaders/%.comp | build
+	glslc --target-env=vulkan1.3 -O $< -o $@
+
+build/dflash2_grouped.spv: shaders/dflash2.comp shaders/dflash2_grouped.glsl | build
+	glslc --target-env=vulkan1.3 -DACTIVE_TILES -DGROUPED_KV -O $< -o $@
 
 build/dflash2_active.spv: shaders/dflash2.comp | build
 	glslc --target-env=vulkan1.3 -DACTIVE_TILES -O $< -o $@
@@ -117,7 +132,10 @@ build/qwen4_norm_decode.spv: shaders/qwen4_norm_prepare.comp shaders/wave_sum64.
 
 VERIFY_FFN = qwen4_ffn_verify_input qwen4_ffn_plan qwen4_ffn_reuse_gate qwen4_ffn_verify_down
 
-all: build/qwen4_gate256.spv $(foreach n,2 4 8,build/qwen4_verify_pair$(n).spv)
+all: build/qwen4_gate256.spv build/qwen4_router_packed.spv $(foreach n,2 4 8,build/qwen4_verify_pair$(n).spv)
+
+build/qwen4_router_packed.spv: shaders/qwen4_ffn_verify_input.comp | build
+	glslc --target-env=vulkan1.3 -DPACKED_ROUTER -O $< -o $@
 
 build/qwen4_gate256.spv: shaders/qwen4_ffn_reuse_gate.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
 	glslc --target-env=vulkan1.3 -O -DGATE_THREADS=256 $< -o $@
@@ -321,8 +339,10 @@ build/qwen4_small_wmma.spv: shaders/qwen4_dense_wmma.comp shaders/qwen4_matrix_h
 	glslc --target-env=vulkan1.3 -DSMALL_TILE -O $< -o $@
 
 all: build/qwen4_loop.spv build/qwen4_dual.spv build/qwen4_dual_tiled.spv build/qwen4_dual_down.spv build/qwen4_dual_verify_down.spv
+all: build/qwen4_dual_verify.spv
+build/qwen4_dual_verify.spv: DUAL_FLAGS = -DTILED -DVERIFY_TILE
 build/qwen4_dual_tiled.spv: DUAL_FLAGS = -DTILED
-build/qwen4_dual.spv build/qwen4_dual_tiled.spv: shaders/qwen4_dual.comp | build
+build/qwen4_dual.spv build/qwen4_dual_tiled.spv build/qwen4_dual_verify.spv: shaders/qwen4_dual.comp | build
 	glslc --target-env=vulkan1.3 -O $(DUAL_FLAGS) $< -o $@
 build/qwen4_dual_verify_down.spv: DUAL_FLAGS = -DVERIFY_POSITIONS
 build/qwen4_dual_down.spv build/qwen4_dual_verify_down.spv: shaders/qwen4_ffn_down.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build

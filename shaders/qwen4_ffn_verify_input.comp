@@ -11,12 +11,22 @@ void main() {
     if(t>=p.width) return;
     if(row<=256) {
         // Four adjacent waves evaluate the same router weight row.
+#ifdef PACKED_ROUTER
+        uint weight=p.router+row*1024+lane;
+#else
         uint weight=(row==256 ? p.shared_router : p.router+row*2048)+lane;
+#endif
         uint x=p.x+t*2048+lane;
         vec2 sums=vec2(0);
         [[unroll]] for(uint i=0;i<2048;i+=64) {
+#ifdef PACKED_ROUTER
+            uint pair=w[weight+i/2];
+            sums.x+=uintBitsToFloat(pair<<16)*uintBitsToFloat(w[x+i]);
+            sums.y+=uintBitsToFloat(pair&0xffff0000u)*uintBitsToFloat(w[x+i+32]);
+#else
             sums.x+=uintBitsToFloat(w[weight+i])*uintBitsToFloat(w[x+i]);
             sums.y+=uintBitsToFloat(w[weight+i+32])*uintBitsToFloat(w[x+i+32]);
+#endif
         }
         float v=sums.x+sums.y;
         v+=subgroupShuffleXor(v,16);

@@ -24,6 +24,51 @@ class DecodeTuningTest < Minitest::Test
     @graph.send(:tune_verification,width,ops)
   end
 
+  def test_dual_verify_tiles_only_adapter_projections_and_preserves_tail_width
+    ops = []
+    @graph.instance_variable_set(:@prompt_dispatches,ops)
+    @graph.instance_variable_set(:@dual_kernel,77)
+    @graph.instance_variable_set(:@short_kernels,{77=>true})
+    @graph.instance_variable_set(:@saving_prefix,true)
+    @graph.instance_variable_set(:@dual_verify,true)
+    (2..8).each do |width|
+      @graph.instance_variable_set(:@batch,width)
+      (0..5).each do |code|
+        args = [code]+[0]*15
+        @graph.send(:schedule_projection,77,32,args)
+        kernel,params,groups,tiles = ops.last
+        assert_equal 0,args[11]
+        if code.between?(1,4)
+          assert_equal 'qwen4_dual_verify',@kernels.key(kernel).first
+          assert_equal [32,(width+3)/4,width],[groups,tiles,params.unpack('L16')[11]]
+        else
+          assert_equal [77,width],[kernel,tiles]
+        end
+      end
+    end
+    @graph.instance_variable_set(:@dual_verify,false)
+    @graph.send(:schedule_projection,77,32,[3]+[0]*15)
+    assert_equal 77,ops.last.first
+  end
+
+  def test_exact_verifier_projection_keeps_the_original_grid_and_parameters
+    ops = []
+    @graph.instance_variable_set(:@prompt_dispatches,ops)
+    @graph.instance_variable_set(:@short_kernels,{})
+    @graph.instance_variable_set(:@variants,{[40,0]=>77})
+    @graph.instance_variable_set(:@saving_prefix,true)
+    [3,5,6,7].each do |width|
+      @graph.instance_variable_set(:@batch,width)
+      [false,true].each do |fixed|
+        @graph.instance_variable_set(:@fixed_verify,fixed)
+        @graph.send(:schedule_projection,77,32,[0]*16)
+        kernel,params,groups,tiles = ops.last
+        assert_equal fixed ? "qwen4_verify#{width}" : 'qwen4_verify_partial',@kernels.key(kernel).first
+        assert_equal [32,1,fixed ? 0 : width],[groups,tiles,params.unpack('L16')[14]]
+      end
+    end
+  end
+
   def test_paired_projection_halves_the_grid_only_for_eligible_rows
     base = dispatch('tile_prompt',[40,0])
     paired = base.dup

@@ -7,6 +7,8 @@ require_relative '../lib/citron/prompt_cache'
 $stdout.sync = true
 capacity, limit, repeats = nil, 256, 3
 compare_cost = compare_table = compare_reuse = compare_mix = false
+verify_flags = []
+bounded = false
 presence = adapter = nil
 passes = 1
 comparisons = []
@@ -28,6 +30,11 @@ parser = OptionParser.new do |o|
   o.on('--context-size N', Integer) { |n| capacity = n }
   o.on('--max-output-tokens N', Integer) { |n| limit = n }
   o.on('--repeats N', Integer) { |n| repeats = n }
+  o.on('--top1', 'Compare first-stage greedy reduction with the full sort') { verify_flags << 'CITRON_VERIFY_TOP1' }
+  o.on('--bounded-head', 'Compare bounded Q6_K greedy projection with the full head') { verify_flags << 'CITRON_VERIFY_TOP1'; bounded = true }
+  o.on('--grouped-kv', 'Compare the original draft attention with grouped 890M KV reads') { verify_flags << 'CITRON_DFLASH2_ACTIVE_TILES' }
+  o.on('--dual-verify', 'Compare four-row Loop 2 adapter verification') { verify_flags << 'CITRON_DUAL_VERIFY' }
+  o.on('--fixed-verify', 'Compare exact-width projections at widths 3, 5, 6 and 7') { verify_flags << 'CITRON_VERIFY_FIXED' }
   o.on('--mix-reuse', 'Compare Q8 stream mixer weight locality at widths 3–8') { compare_mix = true }
   o.on('--short-reuse', 'Compare MoE gate reuse at verifier widths 2 and 3') { compare_reuse = true }
   o.on('--cost', 'Compare the legacy 890M cost profile against default') { comparisons << '890m' }
@@ -43,10 +50,16 @@ parser = OptionParser.new do |o|
   o.on('--decode-table', 'Compare the current verifier tuning table against Wave32') { compare_table = true }
 end
 parser.parse!
-abort 'Choose one comparison' if comparisons.size+[compare_table,compare_reuse,compare_mix].count(true) > 1
-abort 'Requires short-width reuse' if compare_mix && ENV['CITRON_SHORT_REUSE']=='0'
-# Keep the mixer unchanged when isolating the short-width MoE kernels.
-ENV['CITRON_MIX_REUSE'] = '0' if compare_reuse
+abort 'Choose one comparison' if comparisons.size+verify_flags.size+[compare_table,compare_reuse,compare_mix].count(true) > 1
+verify_flag = verify_flags.first
+abort '--dual-verify requires --loop2 FILE' if verify_flag=='CITRON_DUAL_VERIFY' && !adapter
+grouped = verify_flag=='CITRON_DFLASH2_ACTIVE_TILES'
+abort '--bounded-head requires --presence-penalty 0' if bounded && presence!=0
+abort 'Requires short-width reuse' if ((verify_flag && !grouped) || compare_mix) && ENV['CITRON_SHORT_REUSE']=='0'
+# Keep the other short-reuse-dependent optimizations identical on both sides.
+if compare_reuse
+  %w[CITRON_MIX_REUSE CITRON_VERIFY_FIXED CITRON_DUAL_VERIFY CITRON_VERIFY_TOP1].each { |key| ENV[key]='0' }
+end
 compare_cost = comparisons.first
 feature = %w[branch variable bypass tree dynamic multi].include?(compare_cost)
 capacity ||= adapter ? 65_536 : 131_072
@@ -64,10 +77,12 @@ table = ENV.fetch('CITRON_DECODE_TUNING',Citron::VulkanTuning::DECODE_PATH)
 if compare_table
   ENV.delete('CITRON_VERIFY_WAVE32')
   abort 'No matching decode table' unless Citron::VulkanTuning.load_decode(model,nil,256)&.any?
-elsif !compare_cost && !compare_reuse && !compare_mix
+elsif !compare_cost && !compare_reuse && !compare_mix && (!verify_flag || verify_flag=='CITRON_VERIFY_FIXED')
   ENV['CITRON_DECODE_TUNING'] = 'off'
 end
-label = if compare_mix then 'mix_reuse'
+label = if bounded then 'bounded_head'
+        elsif verify_flag then verify_flag.delete_prefix('CITRON_').downcase
+        elsif compare_mix then 'mix_reuse'
         elsif compare_reuse then 'short_reuse'
         elsif compare_table then 'table'
         elsif feature then compare_cost
@@ -89,7 +104,10 @@ begin
   end
   reference = {}
   (compare_cost ? [nil] : %w[0 1]).each do |wave|
-    if compare_mix
+    if verify_flag
+      setting = grouped ? 'grouped' : bounded ? 'bounded' : '1'
+      ENV[verify_flag] = wave=='1' ? setting : '0'
+    elsif compare_mix
       ENV['CITRON_MIX_REUSE'] = wave
     elsif compare_reuse
       ENV['CITRON_SHORT_REUSE'] = wave
@@ -129,6 +147,10 @@ begin
               last = Process.clock_gettime(Process::CLOCK_MONOTONIC)
               first ||= last
               output << id
+            end
+            if bounded && wave=='1'
+              head = cache.instance_variable_get(:@target).instance_variable_get(:@active).last.first
+              abort 'Bounded head not available' unless head.instance_variable_get(:@pack_head)
             end
             abort "#{file}: need at least two generated tokens" if output.size < 2
             reference[file] ||= output

@@ -90,9 +90,12 @@ Set `CITRON_DFLASH2_ACTIVE_TILES=1` to try an experimental draft attention shade
 ```sh
 rake compile
 diagnostics/bench-dflash2-attention build/dflash2.spv > build/attention.jsonl
+diagnostics/bench-dflash2-attention build/dflash2.spv build/dflash2_grouped.spv > build/grouped.jsonl
 ```
 
 This compares all merged FP32 outputs bit for bit at widths 2, 4 and 8 using deterministic synthetic Q/K/V, including tile boundaries and ring wraparound. Timings are GPU medians for attention and merge in one draft layer, not end-to-end generation rates.
+
+`CITRON_DFLASH2_ACTIVE_TILES=grouped` selects a second experimental shader on Radeon 890M with shared target buffers. Each workgroup processes the eight query heads that share a KV head. It also skips empty tiles and parallelizes independent exponentials in the merge, preserving the order of the FP32 sums. Use `0` for the original shader or `1` for active tiles without KV grouping. Compare generated token IDs and decode rates with `diagnostics/bench-dflash2-decode --grouped-kv --context-size 65536 --presence-penalty 0 "$model" "$draft_gguf" prose.txt code.txt`.
 
 #### DFlash2 decode on the 890M
 
@@ -117,6 +120,31 @@ diagnostics/bench-qwen4-mix
 CITRON_DFLASH2_COST=890m-v2 CITRON_DFLASH2_LOOKUP=1 diagnostics/bench-dflash2-decode \
   --mix-reuse --presence-penalty 0 "$model" "$draft_gguf" code.txt prose.txt
 ```
+
+`CITRON_PACK_ROUTER=1` lets Radeon 890M short-width verification read two router weights per word. Each layer must have FP32 routed and shared router tensors with every low half-word zero, otherwise that layer keeps its FP32 path. The verifier restores the original FP32 bits before multiplication. Scalar and prompt paths keep their original tensors. The extra copy costs about 40 MiB for 40 eligible layers, shared between Loop 2 visits. Run `diagnostics/bench-qwen4-router "$model"` to check the router outputs and time the two kernels separately.
+
+With `--loop2` and Radeon 890M short-width reuse, verification now shares the adapter's BF16 mixer and LoRA weights across up to four rows. In the last tile, unused lanes read the last valid input but do not write a result. This leaves the scalar and prefill shaders unchanged. Use `CITRON_DUAL_VERIFY=0` for the original per-row adapter projections.
+
+`CITRON_VERIFY_FIXED=1` optionally specializes dense verifier projections at widths 3, 5, 6 and 7 instead of masking an eight-row shader. It does not fix the adaptive window length. This option requires 890M short-width reuse and changes the decode tuning signature. Use `CITRON_DECODE_TUNING=off` or create a separate table with `CITRON_VERIFY_FIXED=1 diagnostics/tune-decode --output build/fixed-decode.json "$model" code.txt` and use `CITRON_DECODE_TUNING=build/fixed-decode.json`. The `--fixed-verify` comparison disables decode tuning for both sides.
+
+```sh
+diagnostics/bench-dflash2-decode --dual-verify --loop2 "$adapter" --presence-penalty 0 "$model" "$draft_gguf" prose.txt code.txt
+diagnostics/bench-dflash2-decode --fixed-verify --presence-penalty 0 "$model" "$draft_gguf" prose.txt code.txt
+```
+
+#### Experimental greedy output heads on the 890M
+
+`CITRON_VERIFY_TOP1=1` computes the full projection, replacing only the first 256-way sort with a single-wave maximum and lowest-ID tie break. `CITRON_VERIFY_TOP1=bounded` instead screens vocabulary rows before doing the exact greedy reduction. Both are opt-in and use the short-width verifier path. They leave scalar decoding and the draft's top-16 projection unchanged.
+
+The bounded path requires a compact Q6_K output of shape 2048 × 248320, one candidate, no LangFix or penalties (`presence_penalty: 0`, `repetition_penalty: 1`). Otherwise the original head runs. It adds approximately 292 MiB to the resident GPU arena, including a second layout of the high four bits and scales. For each signed Q6 weight code, its upper nibble `h` bounds it to `[4h−32, 4h−29]`. The shader scores the midpoint and bounds the omitted contribution by 1.5 times the weighted activation L1 norm plus an FP32 allowance. It re-scores the best midpoint with the original Q6_K dot product and re-scores every row whose upper bound reaches or exceeds this threshold. The result is chosen **only** from full Q6_K scores, with the smallest token ID winning ties. Many near-ties can increase the work. Full logits are recomputed on demand for audits, not materialized on every verification. This is an experimental path for finite inputs, not a top-k approximation.
+
+```sh
+diagnostics/bench-qwen4-top1
+diagnostics/bench-dflash2-decode --bounded-head --presence-penalty 0 --context-size 65536 "$model" "$draft_gguf" prose.txt code.txt
+CITRON_VERIFY_TOP1=bounded diagnostics/bench-qwen4-verifier --top1 --context-size 8192 --prefill-batch 256 "$model" code.txt
+```
+
+#### Adaptive verification
 
 For an experimental adaptive-window cost profile, start the CLI or server with `CITRON_DFLASH2_COST=890m`. It applies only to Radeon 890M with an eight-token DFlash2 block and adaptive decoding (`--temperature 0` by default for this benchmark). The initial costs predate short-width MoE reuse and use the equal-weight average of normalized per-width median round times on a 4K coding prompt and a Japanese prose prompt, with UD-Q4_K_XL and the Q8 drafter. The first 12 rounds still use the confidence cutoff, and measured timings continue updating the estimates. Unset the variable or use `default` to restore the original profile.
 
@@ -191,6 +219,24 @@ diagnostics/profile-dflash2 --repeats 3 --gpu-replay "$model" "$draft_gguf" code
 This diagnostic uses greedy decoding with reasoning off, no penalties, a 65,536-token context and a 256-token output limit by default. It records each adaptive round, including the anchor in `width` but not `accepted`. Throughput excludes the first emitted token. `draft_ms` includes deferred feature injection and proposal selection; `verify_ms` includes deferred state restoration. `accept_ms` is the host-side acceptance check. The last round can accept more tokens than the output cap allows it to emit.
 
 `--gpu-replay` runs a separate timestamped pass using the first run's width sequence for each input. It checks verified blocks, accepted prefix lengths and generated token IDs against that run, not against sequential decoding. Divergent replays are excluded and cause a nonzero exit after the remaining prompts have been processed. Only use `replay:false` rows for wall-clock measurements. Replay `gpu_ms` intervals for widths 2–8 can overlap; do not sum them to calculate elapsed time.
+
+For a non-overlapping breakdown of the verifier trunk, use `--trunk` (implies `--gpu-replay`). It groups independent projections up to their shared barrier, clips each interval to exclude time already attributed to an earlier group, and reports uncovered gaps separately. These are elapsed intervals, not isolated shader or barrier costs. The span runs from the first trunk dispatch to the last, excluding the output head, deferred restore and width 1. `QKV` includes the recurrent beta/alpha projection. `Adapter` excludes the fused down projection, which is counted under `Down`.
+
+```sh
+diagnostics/profile-dflash2 --trunk --repeats 1 --loop2 "$adapter" "$model" "$draft_gguf" prose.txt code.txt > trunk.jsonl
+diagnostics/report-trunk trunk.jsonl
+```
+
+For a breakdown of draft inference, replace `--pipeline` below with `--forecast` and use the same report command. Dispatch times are collected only during replay. The report groups operations across five layers (`ffn_gate` includes the fused up projection, `output` is vocabulary projection) and divides by the number of forecasts, not by all rounds. It excludes injection and bypassed rounds. The dispatch span is **inside** the forecast submission, not extra time. Use live runs without dispatch timestamps for throughput comparisons.
+
+For end-to-end queue profiling, rebuild with `rake compile` and use `--pipeline` **instead of** `--gpu-replay`. Add `--loop2 "$adapter"` to profile two passes. Tree policies and draft bypass can also be enabled via their environment variables.
+
+```sh
+CITRON_DFLASH2_COST=890m-v2 CITRON_DFLASH2_LOOKUP=1 diagnostics/profile-dflash2 --pipeline --repeats 3 "$model" "$draft_gguf" code.txt prose.txt > pipeline.jsonl
+diagnostics/report-pipeline pipeline.jsonl
+```
+
+Live runs time the blocking Vulkan calls, input preparation, proposal selection, acceptance and Ruby GC. Thread CPU time and allocations include instrumentation. A separate replay checks draft lattice bytes, blocks, branch choices, accepted lengths and output IDs. It inserts GPU timestamps into the same submissions around feature injection, draft forecast, deferred restore, target trunk, output head and optional branch compaction. These are queue intervals including dependencies and transfers, not shader-only time. `vkQueueWaitIdle` overlaps GPU work; **do not add wait time to GPU time**. Gaps between submissions include host work, scheduling and query readback, and do not measure device-wide idle time. Compare the reported replay duration with the matched first live run before attributing costs. Prefill and first-token latency are excluded.
 
 #### Vulkan decode autotuning (890M, DFlash2 verifier)
 

@@ -15,6 +15,8 @@ module Citron
     WMMA_EXPERT_FORMATS = %w[Q8_0 Q4_K Q5_K Q6_K IQ4_XS].map { |type| TILES.fetch(type).first }.freeze
     WIDE_WMMA_EXPERT_FORMATS = (WMMA_EXPERT_FORMATS + %w[IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S].map { |type| TILES.fetch(type).first }).freeze
     BACKBONE_MATRIX_FORMATS = %w[Q4_K Q5_K Q6_K IQ4_XS].map { |type| TILES.fetch(type).first }.freeze
+    VERIFY_PROJECTIONS = %w[tile_prompt qwen4_verify2 qwen4_verify3 qwen4_verify4 qwen4_verify5
+                            qwen4_verify6 qwen4_verify7 qwen4_verify_partial].freeze
     attr_reader :ple_input
 
     def self.prefill_batch(tokens, verifier: false, model: nil, capacity: nil, looped: nil, gpu_index: nil)
@@ -508,7 +510,7 @@ module Citron
     # the last run without a barrier. The block yields [kernel, words].
     def mark_independent_projections(ops)
       return if ENV['CITRON_JOIN_ALL'] == '1'
-      shaders = %w[tile_prompt qwen4_verify2 qwen4_verify4 qwen4_verify_partial]
+      shaders = VERIFY_PROJECTIONS
       projection = lambda do |kernel|
         name = @prompt_kernels.key(kernel)&.first
         name ? shaders.include?(name) : @variants.key(kernel) && @variants.key(kernel).first & 256 == 0
@@ -596,14 +598,14 @@ module Citron
       unless groups.is_a?(Array)
         return if (@batch%128).zero? && @prefill_mix.key?(args[2])
         first, second = @variants.key(kernel)
-        if @saving_prefix && [3,5,6,7].include?(@batch)
+        if @saving_prefix && !@fixed_verify && [3,5,6,7].include?(@batch)
           tile = prompt_kernel('qwen4_verify_partial',[first,second])
           params = args.dup
           params[14] = @batch
           @prompt_dispatches << [tile,params.pack('L16'),groups,1]
           return
         end
-        if [2,4].include?(@batch)
+        if [2,4].include?(@batch) || (@saving_prefix && @fixed_verify && @batch.between?(3,7))
           tile = prompt_kernel("qwen4_verify#{@batch}",[first,second])
           @prompt_dispatches << [tile,args.pack('L16'),groups,1]
           return

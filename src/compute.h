@@ -28,6 +28,7 @@ void citron_input(Compute *c, uint64_t offset, uint32_t bytes);
 void citron_output(Compute *c, uint64_t offset, uint32_t bytes);
 int citron_finish(Compute *c);
 int citron_run(Compute *c);
+int citron_last_sequence(Compute *c, double ms[7]);
 int citron_last_times(Compute *c, double *ms, uint32_t capacity);
 int citron_last_ticks(Compute *c, double *ns, uint32_t capacity);
 int citron_bind_shared_buffer(Compute *dst, uint32_t binding, Compute *src);

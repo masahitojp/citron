@@ -25,12 +25,13 @@ inputs = Array.new(8*2048) { rng.rand*2-1 }.pack('e*') +
   bytes = (out+lengths.size*stride)*4
   expected = nil
   medians = [reference,candidate].map do |shader|
+    heads = File.basename(shader)=='dflash2_grouped.spv' ? 2 : 16
     vk.open(bytes,shader,profile_decode:true,host_table_bytes:4096) do |ctx,mem|
       mem[q*4,inputs.size] = inputs
       lengths.each_with_index { |n,i| mem[16*i,16] = [n+first,width,first,1].pack('L4') }
       vk.check(vk.upload(ctx))
       lengths.each_index do |i|
-        vk.record_grid(ctx,0,[2,q,tiles,k,v,4*i].pack('L*').ljust(64,"\0"),64,width,16)
+        vk.record_grid(ctx,0,[2,q,tiles,k,v,4*i].pack('L*').ljust(64,"\0"),64,width,heads)
         vk.record_grid(ctx,0,[3,tiles,out+i*stride,4*i].pack('L*').ljust(64,"\0"),16,width,1)
       end
       vk.output(ctx,out*4,bytes-out*4)

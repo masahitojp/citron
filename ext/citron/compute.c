@@ -279,6 +279,14 @@ static VALUE r_record_grid_unjoined(VALUE self, VALUE ctx, VALUE kernel, VALUE p
     return Qnil;
 }
 
+static VALUE r_last_sequence(VALUE self, VALUE ctx) {
+    double ms[7];
+    int n = citron_last_sequence(gpu(ctx), ms);
+    VALUE result = rb_ary_new_capa(n);
+    for (int i = 0; i < n; ++i) rb_ary_push(result, DBL2NUM(ms[i]));
+    return result;
+}
+
 static VALUE r_last_times(VALUE self, VALUE ctx, VALUE times, VALUE capacity) {
     return INT2NUM(citron_last_times(gpu(ctx), citron_buffer_output(times, sizeof(double) * NUM2UINT(capacity)), NUM2UINT(capacity)));
 }
@@ -344,6 +352,7 @@ void citron_init_compute(VALUE citron) {
     rb_define_singleton_method(mod, "record", r_record, 4);
     rb_define_singleton_method(mod, "record_grid", r_record_grid, 6);
     rb_define_singleton_method(mod, "record_grid_unjoined", r_record_grid_unjoined, 6);
+    rb_define_singleton_method(mod, "last_sequence", r_last_sequence, 1);
     rb_define_singleton_method(mod, "last_times", r_last_times, 3);
     rb_define_singleton_method(mod, "last_ticks", r_last_ticks, 3);
     rb_define_singleton_method(mod, "transfer_kv", r_transfer_kv, 6);

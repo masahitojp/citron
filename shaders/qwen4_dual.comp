@@ -7,7 +7,11 @@
 // tokens share BF16 loads; the projection order is identical for one row.
 layout(local_size_x=256) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
-layout(push_constant) uniform Params { uint op,x,m,y,a,b,tmp,gate,norm,flag,omega; } p;
+layout(push_constant) uniform Params { uint op,x,m,y,a,b,tmp,gate,norm,flag,omega;
+#ifdef VERIFY_TILE
+    uint width;
+#endif
+} p;
 float readf(uint i) { return uintBitsToFloat(w[i]); }
 float bf(uint base,uint i) {
     return uintBitsToFloat((w[base+i/2] << ((1-(i&1))*16)) & 0xffff0000u);
@@ -15,9 +19,19 @@ float bf(uint base,uint i) {
 #ifdef TILED
 #define ACC vec4
 const uint rows=4;
+#ifdef VERIFY_TILE
+// Repeat the last valid input in the unused lanes. Never access a rejected
+// tail's scratch rows or write padding into the next packed allocation.
+uint valid;
+vec4 loadRows(uint base,uint stride) {
+    return vec4(readf(base),readf(base+min(1u,valid-1)*stride),
+                readf(base+min(2u,valid-1)*stride),readf(base+(valid-1)*stride));
+}
+#else
 vec4 loadRows(uint base,uint stride) {
     return vec4(readf(base),readf(base+stride),readf(base+2*stride),readf(base+3*stride));
 }
+#endif
 #else
 #define ACC float
 const uint rows=1;
@@ -45,9 +59,14 @@ ACC reduceSum(ACC x,uint tid) {
 }
 void main() {
     uint t=gl_WorkGroupID.y*rows,tid=gl_LocalInvocationIndex,r=gl_WorkGroupID.x,i=r*256+tid;
+#ifdef VERIFY_TILE
+    valid=min(rows,p.width-t);
+#else
+#define valid rows
+#endif
     // 2 is a request-wide bypass. Flags 0/1 can vary within a tile at </think>.
     if(p.flag!=0 && w[p.flag+t]==2) {
-        if(p.op==4) for(uint h=0;h<rows;h++) w[p.y+(t+h)*2048+i]=0;
+        if(p.op==4) for(uint h=0;h<valid;h++) w[p.y+(t+h)*2048+i]=0;
         return;
     }
 #ifndef TILED
@@ -77,7 +96,7 @@ void main() {
     if(p.op==1 || p.op==3) {
         for(uint k=tid;k<n;k+=256) sum+=loadRows(p.x+t*n+k,n)*bf(p.a,r*n+k);
         sum=reduceSum(sum,tid);
-        if(tid==0) for(uint h=0;h<rows;h++) {
+        if(tid==0) for(uint h=0;h<valid;h++) {
             float v=vec4(sum)[h];
             if(p.op==1) v/=1+exp(-v);
             else if(p.flag!=0 && w[p.flag+t+h]!=0) v*=uintBitsToFloat(p.omega);
@@ -89,7 +108,7 @@ void main() {
             sum+=loadRows(base,rank)*uintBitsToFloat(bits<<16);
             sum+=loadRows(base+1,rank)*uintBitsToFloat(bits&0xffff0000u);
         }
-        for(uint h=0;h<rows;h++) {
+        for(uint h=0;h<valid;h++) {
             uint j=(t+h)*n+i;
             float v=vec4(sum)[h];
             if(p.op==2) w[p.y+j]=floatBitsToUint(readf(p.x+j)+v/(1+exp(-bf(p.gate,i))));

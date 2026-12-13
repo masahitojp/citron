@@ -1,0 +1,82 @@
+#!/usr/bin/env ruby
+# Report one --pipeline JSONL file at a time. Clock domains are never subtracted.
+require 'json'
+abort "Usage: #{$0} TRACE.jsonl [...]" if ARGV.empty?
+
+def report(label,traces)
+  replay,live = traces.partition { |t| t.fetch('replay') }
+  runs = live.flat_map { |t| t.fetch('rows') }
+  rows = replay.flat_map { |t| t.fetch('rows') }
+  events = rows.flat_map { |r| r.fetch('submissions') }
+  ms = live.sum { |t| t.fetch('decode_ms') }
+  tokens = live.sum { |t| t.fetch('output')-1 }
+  gpu = Hash.new(0.0)
+  gaps = Hash.new(0.0)
+  replay.each do |t|
+    prev = nil
+    t.fetch('rows').each do |r|
+      r.fetch('submissions').each do |s|
+        s.fetch('gpu_ms').each { |k,v| gpu[k]+=v }
+        if prev
+          gap = s.fetch('gpu_start_ms')-prev
+          abort 'GPU clock moved backwards' if gap.negative?
+          gaps[s.fetch('stages').first]+=gap
+        end
+        prev = s.fetch('gpu_end_ms')
+      end
+    end
+  end
+  n = rows.size.to_f
+  wall = rows.sum { |r| r.fetch('round_ms') }
+  ref = live.select { |t| t['run']==1 }.sum { |t| t.fetch('rows').sum { |r| r.fetch('round_ms') } }
+  outside = ms - runs.sum { |r| r.fetch('submissions').sum { |s| s.fetch('host_ms') } }
+  puts "\n#{label} (ms per round unless noted)"
+  load = traces.filter_map { |t| t['cpu_busy'] }
+  puts 'system CPU busy during decode (incl. replay): %.1f%% to %.1f%%' % [100*load.min,100*load.max] unless load.empty?
+  puts 'live: %d runs, %d rounds, %.2f tok/s, %.3f wall, %.3f outside queue calls' %
+    [live.size,runs.size,tokens*1000/ms,ms/runs.size,outside/runs.size]
+  planning = runs.sum { |r| r['lattice_ms'] ? r.fetch('draft_ms')-r['lattice_ms'] : 0.0 }
+  puts 'live: %.3f post-lattice proposal, %.3f input staging, %.3f accept, %.3f thread CPU, %.3f GC (%d collections), %.0f objects' %
+    [planning/runs.size,runs.sum { |r| r.fetch('inputs_ms') }/runs.size,runs.sum { |r| r.fetch('accept_ms') }/runs.size,
+     *%w[thread_ms gc_ms].map { |k| live.sum { |t| t.fetch(k) }/runs.size },live.sum { |t| t.fetch('gc_count') },
+     live.sum { |t| t.fetch('allocated') }.fdiv(runs.size)]
+  puts 'replay: %d rounds, %d submissions, %.3f wall (%+.2f%% vs matched live), %.3f submit, %.3f wait (overlaps GPU)' %
+    [n,events.size,wall/n,100*(wall/ref-1),*%w[submit_ms wait_ms].map { |k| events.sum { |s| s.fetch(k) }/n }]
+  puts 'replay GPU spans: %.3f (%.2f%% of replay round time)' % [gpu.values.sum/n,100*gpu.values.sum/wall]
+  gpu.each { |k,v| puts '  %-12s %7.3f %6.2f%%' % [k,v/n,100*v/wall] }
+  puts 'between submissions: %.3f (includes host processing and timestamp readback)' % (gaps.values.sum/n)
+  forecasts = events.filter_map { |s| s['forecast'] }
+  unless forecasts.empty?
+    abort 'Incomplete forecast trace' unless forecasts.size == events.count { |s| s['gpu_ms'].key?('forecast') }
+    stages = Hash.new(0.0)
+    forecasts.each do |f|
+      times = f.fetch('stages_ms')
+      abort 'Invalid forecast span' if (times.values.sum-f.fetch('span_ms')).abs > 1e-6
+      times.each { |key,v| stages[key]+=v }
+    end
+    puts 'draft dispatches: %.3f ms per forecast (%d calls, excludes bypass)' % [stages.values.sum/forecasts.size,forecasts.size]
+    stages.sort_by { |_,v| -v }.each { |k,v| puts '  %-18s %7.3f' % [k,v/forecasts.size] }
+  end
+  puts 'width rounds mean_trunk_ms mean_head_ms'
+  rows.group_by { |r| r.fetch('width') }.sort.each do |w,rs|
+    times = rs.map { |r| r['submissions'].find { |s| s['gpu_ms'].key?('trunk') }.fetch('gpu_ms') }
+    puts '%5d %6d %13.3f %12.3f' % [w,rs.size,*%w[trunk head].map { |k| times.sum { |h| h.fetch(k) }/times.size }]
+  end
+end
+
+ARGV.each do |path|
+  traces = File.readlines(path).map { |line| JSON.parse(line) }
+  abort 'Expected --pipeline traces' if traces.empty? || !traces.all? { |t| t['pipeline'] }
+  traces.group_by { |t| t.fetch('passes') }.each do |passes,group|
+    group.group_by { |t| t.fetch('file') }.each do |file,ts|
+      a,b = ts.partition { |t| t.fetch('replay') }
+      abort "Missing or duplicate replay: #{file}" unless a.size==1 && b.count { |t| t['run']==1 }==1
+      ref = b.find { |t| t['run']==1 }
+      keys = %w[width accepted depth side_rows side_hit bypass]
+      signature = ->(t) { t.fetch('rows').map { |r| [r.values_at(*keys),r.fetch('submissions').map { |s| s.fetch('stages') }] } }
+      abort "Diverged: #{file}" unless ts.map { |t| t.fetch('sha256') }.uniq.size==1 && signature.call(a.first)==signature.call(ref)
+      report("#{file} passes=#{passes}",ts)
+    end
+    report("#{path} all passes=#{passes}",group)
+  end
+end

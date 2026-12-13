@@ -1,0 +1,44 @@
+#!/usr/bin/env ruby
+# First greedy reduction only. Compare all 970 intermediate pairs per row,
+# including ties, signed zeros, and all-negative-infinity tiles.
+require_relative '../lib/citron/compute'
+require 'json'
+vk = Citron::Compute
+abort 'Expected Radeon 890M' unless vk.probe_gpu(nil).include?('Radeon 890M')
+dir = File.expand_path('../build',__dir__)
+n = 248_320
+groups = n/256
+src = 8*16
+dst = src+8*n
+stride = groups*2
+alt = dst+8*stride
+rng = Random.new(42)
+values = Array.new(n*8) { rng.rand(-100..100).to_f }
+values[0,256] = [-Float::INFINITY]*256
+values[256,256] = [-0.0,0.0]*128
+values[512,256] = [-1.0]*256
+values[512+32] = values[512+63] = 1.0
+vk.open((alt+8*stride)*4,"#{dir}/decode_qwen4_prompt.spv",profile_decode:true) do |ctx,mem|
+  code = File.binread("#{dir}/qwen4_top1.spv")
+  vk.check(vk.add_kernel(ctx,code,code.size))
+  mem[src*4,values.size*4] = values.pack('e*')
+  8.times { |i| mem[i*64,64] = [32,src+i*n,dst+i*stride,n,1,0].pack('L*').ljust(64,"\0") }
+  vk.check(vk.upload(ctx))
+  widths = (2..8).to_a
+  widths.each do |width|
+    vk.record_grid(ctx,0,"\0"*64,groups,width,1)
+    vk.record_grid(ctx,1,[src,alt,n,stride].pack('L4').ljust(64,"\0"),groups,width,1)
+  end
+  vk.output(ctx,dst*4,16*stride*4)
+  vk.check(vk.finish(ctx))
+  buf = "\0"*(widths.size*16)
+  samples = Array.new(25) do
+    vk.check(vk.run(ctx))
+    abort 'Missing timestamps' unless vk.last_times(ctx,buf,widths.size*2)==widths.size*2
+    buf.unpack('d*')
+  end
+  abort 'Different top-1 pairs' unless mem[dst*4,8*stride*4]==mem[alt*4,8*stride*4]
+  samples.drop(4).transpose.map { |ts| ts.sort[10] }.each_slice(2).with_index do |(ref,fast),i|
+    puts JSON.generate(width:widths[i],sort_ms:ref,top1_ms:fast)
+  end
+end

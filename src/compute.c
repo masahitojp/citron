@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define MAX_TIMESTAMPS 8192
 // Modes 25..30 verify a fork, 31..36 compact its selected side row.
@@ -39,7 +40,10 @@ struct Compute {
     VkDescriptorSet set;
     VkCommandPool commands;
     VkCommandBuffer cmd, decode_cmd, prompt_cmd, extra[EXTRA_COMMANDS];
-    VkQueryPool timers;
+    VkQueryPool timers, sequence_pool;
+    VkCommandBuffer markers[5]; // start, restore, checkpoint, trunk, head
+    uint32_t marker_count;
+    double submit_ms, wait_ms;
     float timestamp_ns;
     uint32_t timed_dispatches, verifier_counts[EXTRA_COMMANDS + 2];
     char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
@@ -50,6 +54,7 @@ void citron_free(Compute *c) {
     if (c->device) {
         vkDeviceWaitIdle(c->device);
         vkDestroyQueryPool(c->device, c->timers, NULL);
+        vkDestroyQueryPool(c->device, c->sequence_pool, NULL);
         vkDestroyCommandPool(c->device, c->commands, NULL);
         vkDestroyDescriptorPool(c->device, c->descriptors, NULL);
         for (uint32_t i = 0; i < c->pipeline_count; ++i)
@@ -368,6 +373,21 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
         c->profile_mode = modes[width[0] - '2'];
     }
     c->timestamp_ns = timestamps ? props.limits.timestampPeriod : 0;
+    // Coarse replay markers are independent of the per-dispatch timers.
+    // They do not split submissions or add host waits between stages.
+    if (timestamps && getenv("CITRON_PROFILE_SEQUENCE")) {
+        VkQueryPoolCreateInfo query = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+            .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 5};
+        CHECK(vkCreateQueryPool(c->device, &query, NULL, &c->sequence_pool));
+        ca.commandBufferCount = 5;
+        CHECK(vkAllocateCommandBuffers(c->device, &ca, c->markers));
+        for (uint32_t i = 0; i < 5; ++i) {
+            CHECK(vkBeginCommandBuffer(c->markers[i], &begin));
+            if (!i) vkCmdResetQueryPool(c->markers[i], c->sequence_pool, 0, 5);
+            vkCmdWriteTimestamp(c->markers[i], VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->sequence_pool, i);
+            CHECK(vkEndCommandBuffer(c->markers[i]));
+        }
+    }
     if (timestamps && (profile_decode || getenv("CITRON_PROFILE") || c->profile_mode)) {
         VkQueryPoolCreateInfo query = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
             .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = MAX_TIMESTAMPS};
@@ -746,12 +766,33 @@ void citron_local_copies(Compute *c, const VkBufferCopy *copies, uint32_t count)
                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
 }
 
+static double monotonic_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000.0 + t.tv_nsec / 1e6;
+}
+
+// Read after the ordinary queue wait. Absolute GPU times share a clock across
+// submissions on this queue, not necessarily with the host clock.
+int citron_last_sequence(Compute *c, double ms[7]) {
+    uint64_t ticks[5];
+    uint32_t n = c->marker_count;
+    if (!n || vkGetQueryPoolResults(c->device, c->sequence_pool, 0, n, sizeof(ticks), ticks,
+                                    sizeof(*ticks), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) return 0;
+    ms[0] = c->submit_ms;
+    ms[1] = c->wait_ms;
+    for (uint32_t i = 0; i < n; ++i) ms[i+2] = ticks[i] * (double)c->timestamp_ns / 1e6;
+    return n+2;
+}
+
 // Submit complete device-side schedules in order, with a single host wait for
 // the result. A speculative round can restore, checkpoint and verify here.
-static int run_sequence(Compute **groups, uint32_t count, const uint32_t *steps, uint32_t n) {
+static int run_sequence(Compute **groups, uint32_t count, const uint32_t *steps, uint32_t n, int head) {
     if (!count || !n || n > 3) return VK_ERROR_INITIALIZATION_FAILED;
-    VkCommandBuffer cmds[n * count];
-    uint32_t total = 0;
+    Compute *trace = groups[0]->sequence_pool ? groups[0] : NULL;
+    VkCommandBuffer cmds[n * count + 5];
+    uint32_t total = 0, marker = 0;
+    if (trace) cmds[total++] = trace->markers[marker++];
     for (uint32_t s = 0; s < n; ++s) {
         uint32_t length = steps[2*s], mode = steps[2*s+1];
         if (!length || length > count || mode >= 2 + EXTRA_COMMANDS) return VK_ERROR_INITIALIZATION_FAILED;
@@ -762,17 +803,27 @@ static int run_sequence(Compute **groups, uint32_t count, const uint32_t *steps,
             if (!cmd) return VK_ERROR_INITIALIZATION_FAILED;
             // All widths reuse the same query pool, with different numbers of dispatches.
             if (c->profile_mode == -1) c->timed_dispatches = c->verifier_counts[mode];
+            if (trace && head && s+1 == n && i+1 == length) cmds[total++] = trace->markers[marker++];
             cmds[total++] = cmd;
         }
+        if (trace) cmds[total++] = trace->markers[marker++];
     }
     VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = total, .pCommandBuffers = cmds};
+    double start = trace ? monotonic_ms() : 0;
     VkResult rc = vkQueueSubmit(groups[0]->queue, 1, &submit, VK_NULL_HANDLE);
-    return rc == VK_SUCCESS ? vkQueueWaitIdle(groups[0]->queue) : rc;
+    double submitted = trace ? monotonic_ms() : 0;
+    if (rc == VK_SUCCESS) rc = vkQueueWaitIdle(groups[0]->queue);
+    if (trace) {
+        trace->wait_ms = monotonic_ms() - submitted;
+        trace->submit_ms = submitted - start;
+        trace->marker_count = marker;
+    }
+    return rc;
 }
 
 int citron_run_chain(Compute **groups, uint32_t count, int mode) {
     uint32_t step[] = {count,(uint32_t)mode};
-    return run_sequence(groups,count,step,1);
+    return run_sequence(groups,count,step,1,0);
 }
 
 // Feature injection writes committed K/V. Queue it immediately before the
@@ -780,7 +831,7 @@ int citron_run_chain(Compute **groups, uint32_t count, int mode) {
 int citron_run_draft(Compute *c, uint32_t inject_mode) {
     if (inject_mode!=2 && inject_mode!=3) return VK_ERROR_INITIALIZATION_FAILED;
     uint32_t steps[]={1,inject_mode,1,0};
-    return run_sequence(&c,1,steps,2);
+    return run_sequence(&c,1,steps,2,0);
 }
 
 // Prefix restoration is optional and belongs to the next target read. The
@@ -792,5 +843,5 @@ int citron_run_target(Compute **groups, uint32_t count, int head, uint32_t mode,
     if (checkpoint) { steps[2*n] = trunk; steps[2*n+1] = 5; ++n; }
     steps[2*n] = head ? count : trunk;
     steps[2*n+1] = mode;
-    return run_sequence(groups,count,steps,n+1);
+    return run_sequence(groups,count,steps,n+1,head);
 }

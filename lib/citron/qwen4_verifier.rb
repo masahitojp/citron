@@ -1,10 +1,12 @@
 require_relative 'qwen4_prompt_graph'
 require_relative 'qwen4_fork'
+require_relative 'qwen4_bounded_head'
 
 module Citron
   # All widths share a single set of weights, KV caches and recurrent state.
   class Qwen4VerifierGraph < Qwen4PromptGraph
     include Qwen4Fork
+    include Qwen4BoundedHead
     attr_reader :fork_enabled
     WIDTH_MODES = {1=>0, 2=>2, 3=>16, 4=>3, 5=>17, 6=>18, 7=>19, 8=>4}.freeze
     SAVE = 5
@@ -20,9 +22,12 @@ module Citron
       batch < 1024 && ENV['CITRON_SHORT_REUSE'] != '0' && Compute.probe_gpu(gpu_index).include?('Radeon 890M')
     end
 
-    def initialize(*args, taps: [], device_features: false, decode_tuning: nil, short_reuse: false, fork_enabled: false, **kwargs)
+    def initialize(*args, taps: [], device_features: false, decode_tuning: nil, short_reuse: false, fixed_verify: false, fast_top1: false, fork_enabled: false, **kwargs)
       @fork_enabled = fork_enabled
       @short_reuse = short_reuse
+      @dual_verify = short_reuse && ENV['CITRON_DUAL_VERIFY'] != '0'
+      @fixed_verify = fixed_verify
+      @fast_top1 = fast_top1 == '1'
       @mix_reuse = short_reuse && ENV['CITRON_MIX_REUSE'] != '0'
       @decode_tuning = decode_tuning
       @prefix_states = {}
@@ -30,6 +35,8 @@ module Citron
       @device_features = device_features
       @tap_layers = taps
       super(*args, **kwargs)
+      pack_verifier_routers if short_reuse && ENV['CITRON_PACK_ROUTER']=='1'
+      build_bounded_head if fast_top1 == 'bounded'
       build_fork if @fork_enabled
       @copies = @zero.map { |src,words| [src,reserve(words),words] }
     end
@@ -54,13 +61,58 @@ module Citron
       prompt_times(ctx,*@verify.fetch(width))
     end
 
+    protected attr_reader :router_offsets
+
+    ROUTER_BYTES = 257*2048*2
+    def resident_weight_bytes = super + (@owner ? 0 : @router_offsets&.size.to_i*ROUTER_BYTES)
+
     private
+
+    # Some checkpoints store BF16 router values in FP32 tensors. Keep the
+    # scalar and prompt weights untouched. Later Loop visits reuse the first
+    # visit's packed copy just as they reuse its original weights.
+    def packed_router(io, router, shared)
+      raw = io.pread(256*2048*4,router.offset) + io.pread(2048*4,shared.offset)
+      raise 'short router read' unless raw.bytesize==2*ROUTER_BYTES
+      Weights.pack_router(raw)
+    end
+
+    def pack_verifier_routers
+      kernel = @prompt_kernels[['qwen4_ffn_verify_input',[0,0],nil,false]]
+      return unless kernel
+      @router_offsets = @owner ? @owner.router_offsets : {}
+      unless @owner
+        @router_uploads = {}
+        tensors = @weights.values.to_h { |offset,t,_| [offset,t] }
+        File.open(@model.path,'rb') do |io|
+          @verify.values.first.last.each do |id,params,*|
+            next unless id==kernel
+            _,router,shared = params.unpack('L3')
+            a,b = tensors.fetch(router),tensors.fetch(shared)
+            next unless a.type=='F32' && a.dims==[2048,256] && b.type=='F32' && b.dims==[2048]
+            next unless packed_router(io,a,b)
+            packed = @router_offsets[router] = reserve(ROUTER_BYTES/4)
+            @router_uploads[packed] = [a,b]
+          end
+        end
+      end
+      @verify.each_value do |_,_,ops|
+        ops.each do |op|
+          next unless op.first==kernel
+          args = op[1].unpack('L16')
+          next unless (packed = @router_offsets[args[1]])
+          args[1] = packed
+          op[0] = prompt_kernel('qwen4_router_packed',[0,0])
+          op[1] = args.pack('L16')
+        end
+      end
+    end
 
     # The 890M handles short, multi-row projections faster in 32-lane waves.
     # Keep the full prefill kernels and other GPUs on their existing paths.
     def variant_loader(shader)
-      return :add_wave32_variant if shader == 'qwen4_gate256' || shader.start_with?('qwen4_verify_pair')
-      if %w[tile_prompt qwen4_verify2 qwen4_verify4 qwen4_verify_partial].include?(shader) &&
+      return :add_wave32_variant if shader == 'qwen4_router_packed' || shader == 'qwen4_gate256' || shader.start_with?('qwen4_verify_pair','qwen4_head_')
+      if VERIFY_PROJECTIONS.include?(shader) &&
          ENV['CITRON_VERIFY_WAVE32'] != '0' && Compute.device_name(@ctx).include?('Radeon 890M')
         return :add_wave32_variant
       end
@@ -95,6 +147,15 @@ module Citron
     end
 
     def prompt_op(kernel,groups,args,first,count)
+      # Only full tiles of raw logits. Keep the small pair reductions, top-k
+      # sampling and the scalar reference on the original sort path.
+      if @fast_top1 && kernel.zero? && args.first==32 && args[4]==1 && args[5].zero? &&
+         first.zero? && args[3]==groups*256
+        src,dst = args[1,2]
+        params = [src,dst,@strides.fetch(src),@strides.fetch(dst)].pack('L4').ljust(64,"\0")
+        @prompt_dispatches << [prompt_kernel('qwen4_top1'),params,groups,count]
+        return
+      end
       if @saving_prefix && kernel.zero? && (operand=STATE_OPERANDS[args.first])
         args = args.dup
         args[13] = @prefix_states.fetch(args[operand])
@@ -168,7 +229,7 @@ module Citron
       dispatches.each do |op|
         shader, formats = kernels[op[0]]
         case shader
-        when 'tile_prompt', 'qwen4_verify2', 'qwen4_verify4', 'qwen4_verify_partial'
+        when *VERIFY_PROJECTIONS
           args = op[1].unpack('L16')
           key = "projection:#{width}:#{args[3]}x#{args[9]}:#{formats.join(':')}"
           case @decode_tuning[key]
@@ -224,10 +285,19 @@ module Citron
     def upload_extra_parameters(arena)
       super
       @verify.each_value { |base,data,_| arena[base*4,data.bytesize] = data }
+      if @router_uploads && !@router_uploads.empty?
+        File.open(@model.path,'rb') do |io|
+          @router_uploads.each do |addr,(router,shared)|
+            data = packed_router(io,router,shared) or raise 'router changed during load'
+            arena[addr*4,ROUTER_BYTES] = data
+          end
+        end
+      end
     end
 
     def record_extra_schedules(ctx, previous, readback)
       super
+      pack_bounded_head(ctx) if @pack_head
       record_fork(ctx,previous,readback) if @fork_enabled
       @verify.each do |width,(_,_,dispatches)|
         mode = WIDTH_MODES.fetch(width)
@@ -279,7 +349,13 @@ module Citron
           end
         end
         # Only the explicit logits audit submits SAVE on the output head.
-        Compute.output(ctx,@raw_logits*4,@vocab_size*4) if @raw_logits && mode == SAVE
+        if @raw_logits && mode == SAVE
+          if @audit_projection
+            kernel,groups,args = @audit_projection
+            record_grid(ctx,kernel,args.pack('L16'),groups,1)
+          end
+          Compute.output(ctx,@raw_logits*4,@vocab_size*4)
+        end
         Compute.check(Compute.finish(ctx))
       end
     end
@@ -300,11 +376,13 @@ module Citron
       else
         decode_tuning = VulkanTuning.load_decode(model,gpu_index,batch) if decode_tuning == :auto
         options[:short_reuse] = Qwen4VerifierGraph.short_reuse?(gpu_index,batch)
+        options[:fixed_verify] = options[:short_reuse] && ENV['CITRON_VERIFY_FIXED']=='1'
         fork = %w[1 dynamic multi].include?(ENV['CITRON_DFLASH2_TREE']) && options[:short_reuse] && device_features &&
                batch==256 && prompt_tokens==:resident_890m && (!looped || looped.is_a?(DualCoda)) && !langfix && !split_ffn &&
                candidates==1 && !sampling&.penalties? && Qwen4::ATTENTION_SPLIT==32
         groups = Qwen4VerifierGraph.groups(model,0...layers,capacity,batch,taps:taps,looped:looped,device_features:device_features,decode_tuning:decode_tuning,fork_enabled:fork,**options)
-        groups << Qwen4VerifierGraph.new(model,[],capacity,batch:8,logits:true,langfix:langfix,candidates:candidates,sampling:sampling,decode_tuning:decode_tuning,fork_enabled:fork)
+        groups << Qwen4VerifierGraph.new(model,[],capacity,batch:8,logits:true,langfix:langfix,candidates:candidates,sampling:sampling,decode_tuning:decode_tuning,fork_enabled:fork,
+                                         fixed_verify:options[:fixed_verify],fast_top1:options[:short_reuse] && ENV['CITRON_VERIFY_TOP1'])
       end
       embedding = (looped.is_a?(DualCoda) ? DualCodaEmbedding : Qwen4Embedding).new(model)
       lifetime&.defer { embedding.close }
