@@ -52,21 +52,26 @@ class PromptCacheTest < Minitest::Test
     cache.cached_tokens
   end
 
-  def test_loop_switch_drops_parked_and_active_state_without_reloading
+  def test_loop_switch_restores_only_same_mode_state_without_reloading
     opens = 0
     target = Target.new
     def target.select_loop(n)
       rewind(0,nil) if @passes != n
       @passes = n
     end
+    def target.snapshot = [@passes,position]
+    def target.rewind(n,state)
+      raise 'cross-mode state' if state && state.first != @passes
+      super(n,state&.last)
+    end
     open = lambda do |*, **, &ready|
       opens += 1
       ready.call(target)
     end
-    cache = Citron::PromptCache.new(nil,nil,65536,looped:Citron::DualCoda.allocate,sessions:3)
+    cache = Citron::PromptCache.new(nil,nil,65536,looped:Citron::DualCoda.allocate,sessions:2)
     Citron::Compute.stub(:probe_gpu,'Radeon 890M') do
       Citron::Qwen4Verifier.stub(:open,open) do
-        [[1,'a',0],[1,'b',0],[1,'a',3],[2,'b',0],[2,'b',3],[1,'a',0]].each do |n,key,hits|
+        [[1,'a',0],[1,'b',0],[1,'a',3],[2,'a',0],[2,'a',3],[1,'a',3],[2,'a',3],[1,'b',0]].each do |n,key,hits|
           cache.generate([1,2,3,4],0,sampling:@sampling,seed:1,reuse:true,key:key,loop_passes:n)
           assert_equal hits,cache.cached_tokens
         end
@@ -75,6 +80,28 @@ class PromptCacheTest < Minitest::Test
     assert_equal 1,opens
   ensure
     cache&.close
+  end
+
+  def test_loop_cache_respects_limits_and_reuse_opt_out
+    [[1,10,true,0],[2,0,true,0],[2,10,false,0],[2,10,true,3]].each do |sessions,ram,reuse,hits|
+      cache = Citron::PromptCache.new(nil,nil,65536,looped:Citron::DualCoda.allocate,sessions:sessions,ram_mib:ram)
+      target = Target.new
+      def target.select_loop(n)
+        rewind(0,nil) if @passes != n
+        @passes = n
+      end
+      open = ->(*, **, &ready) { ready.call(target) }
+      Citron::Compute.stub(:probe_gpu,'Radeon 890M') do
+        Citron::Qwen4Verifier.stub(:open,open) do
+          [1,2,1].each_with_index do |n,i|
+            cache.generate([1,2,3,4],0,sampling:@sampling,seed:1,reuse:reuse,loop_passes:n)
+            assert_equal i==2 ? hits : 0,cache.cached_tokens
+          end
+        end
+      end
+    ensure
+      cache&.close
+    end
   end
 
   def test_fast_server_tails_keep_reference_prefill_schedules

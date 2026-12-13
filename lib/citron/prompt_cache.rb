@@ -6,7 +6,7 @@ module Citron
   class PromptCache
     SPACING = 8192
     MAX_CHECKPOINTS = 32
-    Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes)
+    Parked = Struct.new(:key, :tokens, :kv, :target, :draft, :checkpoints, :bytes, :passes)
     attr_reader :cached_tokens
 
     def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192)
@@ -34,10 +34,11 @@ module Citron
       sampling = sampling.for_generation(@vocab, ids)
       bind(sampling,ids.size-1)
       if @switchable
-        # Snapshots include recurrent, attention and speculative state. None
-        # of these may cross a mode change, even with the same session key.
+        # Save under the outgoing topology before select_loop swaps chains.
+        # Allow one transient extra entry until select_session removes the
+        # incoming one. Otherwise a two-slot round trip evicts its own hit.
         if @loop_passes != loop_passes
-          @parked.clear
+          park(@session_limit) if @loop_passes && @session_limit > 1
           @checkpoints.clear
           @drafter&.rewind(nil)
           @loop_passes = loop_passes
@@ -148,7 +149,7 @@ module Citron
       position = active
       if reuse
         @parked.each do |entry|
-          next unless entry.key == key
+          next unless entry.passes == @loop_passes && entry.key == key
           n = reusable(entry.tokens,entry.checkpoints,ids,boundary)
           next if key.nil? && n*4 < entry.tokens.size
           best, position = entry, n if n > position
@@ -189,13 +190,13 @@ module Citron
       return if tokens.empty? || max_entries.zero?
       bytes = @target.kv_bytes(tokens.size) + state_bytes + tokens.size*8
       return if bytes > @budget
-      @parked.delete_if { |entry| entry.key == @key } if @key
+      @parked.delete_if { |entry| entry.passes == @loop_passes && entry.key == @key } if @key
       points = @checkpoints.dup
       points.shift until points.empty? || bytes + points.size*state_bytes <= @budget
       bytes += points.size*state_bytes
       trim_parked(max_entries-1, bytes)
       @parked << Parked.new(@key,tokens.dup,@target.transfer_kv(tokens.size),@target.snapshot,
-                            @drafter&.snapshot,points,bytes)
+                            @drafter&.snapshot,points,bytes,@loop_passes)
     end
 
     # Keep one fallback 128–383 tokens before the end for edits to the last

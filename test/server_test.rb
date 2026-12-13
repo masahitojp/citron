@@ -106,6 +106,48 @@ class ServerTest < Minitest::Test
     assert_equal 3,@last_passes
   end
 
+  def test_loop_auto_follows_the_current_tool_repair_only
+    messages = [{role:'user',content:'Command exited with code 1'}]
+    auto = {messages:messages,loop_passes:'auto'}
+    assert_equal 400,request(auto).first
+    @server.instance_variable_set(:@loop_modes,[1,2])
+    assert_equal 400,request({prompt:'Hi',loop_passes:'auto'},'/v1/completions').first
+    run = lambda do |expected|
+      status,body = request(auto)
+      assert_equal 200,status
+      assert_equal expected,@last_passes
+      assert_equal(expected == 2 ? 'tool_failure' : 'normal', JSON.parse(body).dig('timings','loop_reason'))
+    end
+    tool = lambda do |name,cmd,result|
+      id = "call_#{messages.size}"
+      fn = {name:name,arguments:JSON.generate(command:cmd)}
+      messages << {role:'assistant',tool_calls:[{id:id,type:'function',function:fn}]}
+      messages << {role:'tool',tool_call_id:id,content:result}
+    end
+    run.call(1)
+    tool.call('read','log','Command exited with code 1')
+    run.call(1)
+    tool.call('bash','test',[{type:'text',text:"failure\nCommand exited with code 1"}])
+    run.call(2)
+    request({messages:messages})
+    assert_equal 1,@last_passes
+    @server.instance_variable_set(:@loop_auto,true)
+    request({messages:messages,stream:true})
+    assert_equal 2,@last_passes
+    request({messages:messages,loop_passes:1})
+    assert_equal 1,@last_passes
+    tool.call('bash','ls','ok')
+    tool.call('edit','file','ok')
+    run.call(2)
+    tool.call('bash','test','PASS')
+    run.call(1)
+    tool.call('bash','test','normal text')
+    messages.last[:is_error] = true
+    run.call(2)
+    messages << {role:'user',content:'Next task'}
+    run.call(1)
+  end
+
   def test_stop_across_utf8_and_token_boundaries
     status, body = request({messages: [{role:'user',content:'Hi'}], stop:['STOP','END']},
                            pieces: ["\xe2".b,"\x82\xacST".b,'OP and more','unseen'])

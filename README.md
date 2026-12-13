@@ -219,17 +219,27 @@ Use `--loop2 FILE` to serve **both** the ordinary target and the two-pass target
 ```sh
 CITRON_FAST_TTFT=1 CITRON_DFLASH2_COST=890m-v2 CITRON_DFLASH2_LOOKUP=1 \
   bin/citron --listen 127.0.0.1:8090 --model "$model" --draft "$draft_gguf" \
-  --loop2 "$adapter" --context-size 65536 --reasoning low --temperature 0
+  --loop2 "$adapter" --cache-sessions 2 --context-size 65536 --reasoning low --temperature 0
 ```
 
-Pass the integer `loop_passes` on `/v1/chat/completions` or `/v1/completions` (including streaming). On this server it defaults to **1 on every request**. Set it to **2** to repeat layers 12–27 with learned mixers and LoRA, then use the universal coda on layers 28–39. This changes the target model, not just sampling. `reasoning_effort` is independent: an explicit 2 stays active even with `off`. No automatic retry or difficulty classification is performed.
+Pass the integer `loop_passes` on `/v1/chat/completions` or `/v1/completions` (including streaming). The default is **1**. Set it to **2** to repeat layers 12–27 with learned mixers and LoRA, then use the universal coda on layers 28–39. This changes the target model, not just sampling. `reasoning_effort` is independent: an explicit 2 stays active even with `off`.
 
 ```sh
 curl -s http://127.0.0.1:8090/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"model":"Qwen4-35B-A3B","messages":[{"role":"user","content":"Explain stable sorting."}],"loop_passes":2,"reasoning_effort":"low","max_tokens":512}'
 ```
 
-`/props` advertises the supported values in `chat_template_caps.loop_passes`. The switchable server returns the selected value in final `timings.loop_passes`. Switching does not reload the weights, but **invalidates all live and parked prompt caches**: submit the full conversation and expect fresh prefill. Staying in the same mode retains normal cache behavior. Both modes reserve the second visit's recurrent and KV storage. As usual, changing sampler settings that require a different graph can trigger a rebuild.
+#### Automatic promotion for tool-based repair
+
+For chat, send `"loop_passes":"auto"` or start the server with `--loop2 "$adapter" --loop-auto` to make this the default for clients that cannot send custom fields. Explicit integers always override it. Raw `/v1/completions` remains numeric only. `/props` exposes `chat_template_caps.loop_passes`, `loop_auto` (supported) and `loop_default` (chat default). Final `timings.loop_passes` reports the actual integer; auto requests also report `timings.loop_reason` (`normal` or `tool_failure`).
+
+Auto starts at 1. After a failed tool result it selects 2 for subsequent model calls, including intervening reads and edits. A successful retry of the same function with the same arguments clears that failure. It returns to 1 once all failures are cleared or a new user turn starts. The server never executes or retries tools. Send the full history: the decision is reconstructed from matching assistant `tool_calls[].id` and tool `tool_call_id` since the latest user message, not from shared server state.
+
+Prefer boolean `is_error`/`isError`/`success` or integer `exit_code`/`exitCode` fields on tool messages. For shell tools such as `bash`, auto also recognizes these fields in JSON result text and common terminal summaries such as `Command exited with code 1`. Text detection is heuristic: an unmatched command or changed retry arguments can keep the turn promoted; unmarked output counts as success. User text alone never triggers promotion.
+
+#### Switching and cache reuse
+
+Switching does not reload weights. Each mode has separate recurrent, KV and draft state, even with the same `prompt_cache_key`. **Use at least `--cache-sessions 2`** (default 4) and enough `--cache-ram` for both modes. The first use of each mode still needs prefill. Switching back can restore that mode's own longest reusable prefix from host RAM; no states are copied from one depth to the other. One slot, eviction, `--cache-ram 0` or `cache_prompt:false` prevents a switch-back hit. Keep sending the full conversation, preferably with a stable `prompt_cache_key`. Both modes reserve the second visit's GPU storage. Changing sampler settings that require a different graph can still trigger a rebuild.
 
 For a GPU audit, stop the server and run the following separately (the first command needs at least 4096 formatted input tokens):
 

@@ -27,25 +27,29 @@ Citron::Qwen4Verifier.prepend(LoopAudit)
 begin
   ids = Citron::Vocab.tokens(vocab,sampling.format_prompt(File.binread(file)))
   abort 'Need at least 4096 input tokens' if ids.size < 4096
-  cases = [482,33,40,64,512,4096].map { |n| ids.first(n) }
+  cases = [482,33,40,64,512].map { |n| ids.first(n) }
   cases << ids.first(61) + [Citron::DualCodaEmbedding::THINK_END] + ids.last(5)
+  cases << ids.first(4096)
   reference = {}
   [nil,loop2].each do |adapter_weights|
     cache = Citron::PromptCache.new(model,vocab,65_536,looped:adapter_weights,draft:draft,sessions:2)
     begin
       target = nil
-      (adapter_weights ? [2,1,2] : [1]).each do |passes|
+      (adapter_weights ? [2,1,2,1,2] : [1]).each_with_index do |passes,visit|
+        restore = visit >= 3
         cases.each_with_index do |input,i|
+          next if restore && i != cases.size-1
           LoopAudit.first = nil
           output = []
-          cache.generate(input,8,sampling:sampling,seed:42,reuse:i.zero?,key:'same',loop_passes:passes) { |id| output << id }
+          cache.generate(input,8,sampling:sampling,seed:42,reuse:restore || i.zero?,key:'same',loop_passes:passes) { |id| output << id }
           target ||= cache.instance_variable_get(:@target)
           abort 'reloaded target' unless cache.instance_variable_get(:@target).equal?(target)
-          abort 'cross-mode hit' unless cache.cached_tokens.zero?
+          expected = restore ? input.size-1 : 0
+          abort "expected #{expected} cached, got #{cache.cached_tokens}" unless cache.cached_tokens == expected
           abort 'missing logits' unless LoopAudit.first
           result = [LoopAudit.first,output]
           reference[[passes,i]] ||= result
-          puts "#{passes} #{input.size} #{LoopAudit.first} #{output.inspect}"
+          puts "#{passes} #{input.size} #{LoopAudit.first} #{output.inspect} cached=#{cache.cached_tokens}"
           abort "logits or token mismatch at #{passes}/#{i}" unless result == reference[[passes,i]]
         end
       end

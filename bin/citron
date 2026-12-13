@@ -41,6 +41,7 @@ parser = OptionParser.new do |opts|
   end
   opts.on('--looped FILE', 'Use the three-pass Qwen4 adapter (.safetensors, default off)') { |file| looped = file }
   opts.on('--loop2 FILE', 'Server: enable loop_passes 1/2 with the Strata dual-coda adapter (890M)') { |file| server_options[:loop2] = file }
+  opts.on('--loop-auto', 'Server: default chat to automatic Loop 2 on tool failure (requires --loop2)') { server_options[:loop_auto] = true }
   opts.on('--langfix', 'Apply LangFix v4 to answer tokens (default off)') { langfix = true }
   opts.on('--draft FILE', 'Use a Q8 DFlash2 drafter (default off)') { |file| draft = file }
   opts.separator ''

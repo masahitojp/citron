@@ -3,6 +3,7 @@ require 'securerandom'
 require 'webrick'
 require_relative '../citron'
 require_relative 'chat'
+require_relative 'loop_policy'
 require_relative 'prompt_cache'
 
 module Citron
@@ -85,8 +86,10 @@ module Citron
       app&.close
     end
 
-    def initialize(path, context_size:, draft: nil, looped: nil, loop2: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: 8192,
+    def initialize(path, context_size:, draft: nil, looped: nil, loop2: nil, loop_auto: false, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: 8192,
                    reasoning: Sampling::DEFAULT_EFFORT, seed: draft ? 42 : 1, max_output_tokens: nil, **sampling_options)
+      raise ArgumentError, '--loop-auto requires --loop2' if loop_auto && !loop2
+      @loop_auto = loop_auto
       @loop_modes = looped ? [3] : [1]
       if loop2
         raise ArgumentError, '--loop2 and --looped are mutually exclusive' if looped
@@ -164,7 +167,8 @@ module Citron
       {role: 'model', model_alias: @name, model_path: File.basename(@model.path), total_slots: 1,
        modalities: {vision: false, audio: false, video: false},
        chat_template: @model.metadata['tokenizer.chat_template'],
-       chat_template_caps: {reasoning_effort_levels: Sampling::EFFORTS, loop_passes: @loop_modes},
+       chat_template_caps: {reasoning_effort_levels: Sampling::EFFORTS, loop_passes: @loop_modes,
+                            loop_auto: @loop_modes.include?(2), loop_default: @loop_auto ? 'auto' : @loop_modes.first},
        default_generation_settings: {n_ctx: @capacity, params: {reasoning_effort: @reasoning, seed: @seed,
          n_predict: @max_output_tokens || -1, temperature: @defaults.temperature, reasoning_temperature: @defaults.reasoning_temperature,
          top_k: @defaults.top_k, top_p: @defaults.top_p, min_p: @defaults.min_p,
@@ -187,8 +191,10 @@ module Citron
       raise ArgumentError, 'only text output is supported' if data['response_format'] && data['response_format'] != {'type'=>'text'}
       raise ArgumentError, 'frequency_penalty is unsupported' unless data.fetch('frequency_penalty',0) == 0
       modes = @loop_modes || [1]
-      passes = data.fetch('loop_passes',modes.first)
-      unless passes.is_a?(Integer) && modes.include?(passes)
+      passes = data.fetch('loop_passes',chat && @loop_auto ? 'auto' : modes.first)
+      if passes == 'auto'
+        raise ArgumentError, 'loop_passes auto requires --loop2 and chat completions' unless chat && modes.include?(2)
+      elsif !passes.is_a?(Integer) || !modes.include?(passes)
         raise ArgumentError, "loop_passes must be one of: #{modes.join(', ')} (2 requires --loop2)"
       end
       stream = data.fetch('stream',false)
@@ -210,6 +216,7 @@ module Citron
       sampling = Sampling.new(reasoning: effort, draft: @draft, **@sampling_options.merge(options))
       conversation = Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto')) if chat
       text = chat ? conversation.prompt(sampling) : data['prompt']
+      passes,loop_reason = LoopPolicy.resolve(data['messages']) if passes == 'auto'
       raise ArgumentError, 'expected a nonempty text prompt' unless text.is_a?(String) && !text.empty?
       ids = Vocab.tokens(@vocab, text)
       room = @capacity - ids.length
@@ -239,6 +246,7 @@ module Citron
           reason, usage = run_completion(timings, ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key, passes, &emit)
           stats = timings.to_h
           stats[:loop_passes] = passes if modes.size > 1
+          stats[:loop_reason] = loop_reason if loop_reason
           warn format("citron %s: prefill %d tokens (%.2f tok/s), %d cached; decode %d tokens (%.2f tok/s)",
                       base[:id], stats[:prompt_n], stats[:prompt_per_second], stats[:cache_n],
                       stats[:predicted_n], stats[:predicted_per_second])
