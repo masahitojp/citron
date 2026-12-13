@@ -52,6 +52,31 @@ class PromptCacheTest < Minitest::Test
     cache.cached_tokens
   end
 
+  def test_loop_switch_drops_parked_and_active_state_without_reloading
+    opens = 0
+    target = Target.new
+    def target.select_loop(n)
+      rewind(0,nil) if @passes != n
+      @passes = n
+    end
+    open = lambda do |*, **, &ready|
+      opens += 1
+      ready.call(target)
+    end
+    cache = Citron::PromptCache.new(nil,nil,65536,looped:Citron::DualCoda.allocate,sessions:3)
+    Citron::Compute.stub(:probe_gpu,'Radeon 890M') do
+      Citron::Qwen4Verifier.stub(:open,open) do
+        [[1,'a',0],[1,'b',0],[1,'a',3],[2,'b',0],[2,'b',3],[1,'a',0]].each do |n,key,hits|
+          cache.generate([1,2,3,4],0,sampling:@sampling,seed:1,reuse:true,key:key,loop_passes:n)
+          assert_equal hits,cache.cached_tokens
+        end
+      end
+    end
+    assert_equal 1,opens
+  ensure
+    cache&.close
+  end
+
   def test_fast_server_tails_keep_reference_prefill_schedules
     old = ENV.delete('CITRON_FAST_TTFT')
     seen = []

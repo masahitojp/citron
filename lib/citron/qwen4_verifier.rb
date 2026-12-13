@@ -139,6 +139,7 @@ module Citron
     end
 
     def record_aux_outputs(ctx,width)
+      super
       if @tap_source
         rows = [width,2048].min
         Compute.link(ctx,ctx,@tap*4,(@tap_source+(width-rows)*@emb)*4,rows*@emb*4)
@@ -296,14 +297,14 @@ module Citron
         groups = Qwen4VerifierGraph.groups(model,0...layers,capacity,batch,taps:taps,looped:looped,device_features:device_features,decode_tuning:decode_tuning,**options)
         groups << Qwen4VerifierGraph.new(model,[],capacity,batch:8,logits:true,langfix:langfix,candidates:candidates,sampling:sampling,decode_tuning:decode_tuning)
       end
-      embedding = Qwen4Embedding.new(model)
+      embedding = (looped.is_a?(DualCoda) ? DualCodaEmbedding : Qwen4Embedding).new(model)
       lifetime&.defer { embedding.close }
       bind = lambda do |active,device|
         if active.size == groups.size
           work.call(new(active,embedding,capacity,candidates,device,batch,sampling,track: !!lifetime,fast_tail:fast_tail))
         else
           g = groups.fetch(active.size)
-          prev = [active.last[1],active.last[0].output] unless active.empty?
+          prev = [active.last[1],active.last[0].handoff_output] unless active.empty?
           g.run(resident:true,previous:prev,gpu_index:gpu_index,readback:g==groups.last,lifetime:lifetime) do |ctx,arena,name|
             bind.call(active+[[g,ctx,arena]],name)
           end
@@ -319,10 +320,27 @@ module Citron
       @active, @embedding, @capacity, @candidates, @device = active, embedding, capacity, candidates, device
       @batch = batch
       @chain = active.map { |_,ctx,_| ctx }
+      if embedding.is_a?(DualCodaEmbedding)
+        # Only the first visit supplies draft taps. Both chains use the
+        # same registered tap buffers, coda and head.
+        @visits = {1 => active.reject { |g,_,_| g.respond_to?(:second_visit) && g.second_visit }, 2 => active}
+      end
       @tokens = [] if track
       @initial_history = embedding.checkpoint if track
       @position = 0
       @penalty_history = [] if sampling&.penalties?
+    end
+
+    # Called under the server slot lock, never within an active generation.
+    def select_loop(passes)
+      active = @visits.fetch(passes)
+      return if active.equal?(@active)
+      raise 'pending verification' if @pending
+      @active = active
+      @chain = active.map { |_,ctx,_| ctx }
+      @embedding.bypass = passes == 1
+      @pending_prompt_features = false
+      rewind(0,nil)
     end
 
     attr_reader :tokens

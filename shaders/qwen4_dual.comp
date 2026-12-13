@@ -1,0 +1,99 @@
+#version 460
+#ifndef TILED
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
+// 0: normalize exit - anchor, 1/2: rank-56 mixer, 3/4: rank-128 LoRA,
+// 5: add the correction before residual injection. Four adjacent prompt
+// tokens share BF16 loads; the projection order is identical for one row.
+layout(local_size_x=256) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params { uint op,x,m,y,a,b,tmp,gate,norm,flag,omega; } p;
+float readf(uint i) { return uintBitsToFloat(w[i]); }
+float bf(uint base,uint i) {
+    return uintBitsToFloat((w[base+i/2] << ((1-(i&1))*16)) & 0xffff0000u);
+}
+#ifdef TILED
+#define ACC vec4
+const uint rows=4;
+vec4 loadRows(uint base,uint stride) {
+    return vec4(readf(base),readf(base+stride),readf(base+2*stride),readf(base+3*stride));
+}
+#else
+#define ACC float
+const uint rows=1;
+float loadRows(uint base,uint stride) { return readf(base); }
+#endif
+shared ACC sums[256];
+ACC reduceSum(ACC x,uint tid) {
+    sums[tid]=x;
+    barrier();
+#ifdef TILED
+    for(uint k=128;k>0;k>>=1) {
+        if(tid<k) sums[tid]+=sums[tid+k];
+        barrier();
+    }
+    return sums[0];
+#else
+    // Preserve the 128,64,32,16,...,1 tree and broadcast the RMS to all waves.
+    uint lane=gl_SubgroupInvocationID & 31u;
+    float a=(sums[lane]+sums[lane+128])+(sums[lane+64]+sums[lane+192]);
+    float b=(sums[lane+32]+sums[lane+160])+(sums[lane+96]+sums[lane+224]);
+    float v=a+b;
+    for(uint k=16;k>0;k>>=1) v+=subgroupShuffleXor(v,k);
+    return subgroupShuffle(v,0);
+#endif
+}
+void main() {
+    uint t=gl_WorkGroupID.y*rows,tid=gl_LocalInvocationIndex,r=gl_WorkGroupID.x,i=r*256+tid;
+    // 2 is a request-wide bypass. Flags 0/1 can vary within a tile at </think>.
+    if(p.flag!=0 && w[p.flag+t]==2) {
+        if(p.op==4) for(uint h=0;h<rows;h++) w[p.y+(t+h)*2048+i]=0;
+        return;
+    }
+#ifndef TILED
+    if(p.op==0) {
+        float sum=0;
+        for(uint k=tid;k<8192;k+=256) {
+            uint j=t*8192+k;
+            float d=readf(p.m+j)-readf(p.x+j);
+            sum+=d*d;
+        }
+        float inv=inversesqrt(reduceSum(sum,tid)/8192.0+1e-6);
+        for(uint k=tid;k<8192;k+=256) {
+            uint j=t*8192+k;
+            float d=readf(p.m+j)-readf(p.x+j);
+            w[p.y+j]=floatBitsToUint(d*inv*(1+bf(p.norm,k)));
+        }
+        return;
+    }
+    if(p.op==5) {
+        uint j=t*2048+i;
+        w[p.y+j]=floatBitsToUint(readf(p.x+j)+readf(p.m+j));
+        return;
+    }
+#endif
+    uint n=p.op<=2?8192:2048,rank=p.op<=2?56:128;
+    ACC sum=ACC(0);
+    if(p.op==1 || p.op==3) {
+        for(uint k=tid;k<n;k+=256) sum+=loadRows(p.x+t*n+k,n)*bf(p.a,r*n+k);
+        sum=reduceSum(sum,tid);
+        if(tid==0) for(uint h=0;h<rows;h++) {
+            float v=vec4(sum)[h];
+            if(p.op==1) v/=1+exp(-v);
+            else if(p.flag!=0 && w[p.flag+t+h]!=0) v*=uintBitsToFloat(p.omega);
+            w[p.tmp+(t+h)*rank+r]=floatBitsToUint(v);
+        }
+    } else {
+        for(uint k=0;k<rank;k+=2) {
+            uint bits=w[p.b+(k/2)*n+i],base=p.tmp+t*rank+k;
+            sum+=loadRows(base,rank)*uintBitsToFloat(bits<<16);
+            sum+=loadRows(base+1,rank)*uintBitsToFloat(bits&0xffff0000u);
+        }
+        for(uint h=0;h<rows;h++) {
+            uint j=(t+h)*n+i;
+            float v=vec4(sum)[h];
+            if(p.op==2) w[p.y+j]=floatBitsToUint(readf(p.x+j)+v/(1+exp(-bf(p.gate,i))));
+            else w[p.y+j]=floatBitsToUint(0.25*v);
+        }
+    }
+}

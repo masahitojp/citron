@@ -212,6 +212,32 @@ diagnostics/bench-hip-moe "$model" code.txt > build/gate-up.jsonl
 
 The standalone Gate/Up comparison targets the 40-layer UD-Q4_K_XL model. After a 256-token prefix, it captures router plans, quantized activations and intermediate outputs for widths 2, 4 and 8. It replays layers 7 and 31 with the selected experts packed contiguously, using both 512- and 256-thread variants. It checks each Vulkan output against the original and reports differences in HIP scales, codes and block sums. This does not compare the Down kernel or end-to-end generation. Each GPU timing is a median of 21 samples after five warmups; transfer and weight packing are excluded.
 
+### Switchable two-pass inference (experimental, Radeon 890M server)
+
+Use `--loop2 FILE` to serve **both** the ordinary target and the two-pass target from one resident GGUF. This requires a local `Qwen4-35B-A3B-Loop.safetensors` in Strata `strata_dual_coda_loop_v1` format (147,355,424 bytes, SHA256 `072faae7c344eaa807fa19c0e6c2a1d87bec7503452f5403be75d05e2210b7f2`). The adapter is not bundled. It is not the three-pass MLX adapter below; the switches are mutually exclusive. This path is limited to the 40-layer, four-stream model, Radeon 890M and contexts up to 65,536. Build with `rake compile` first.
+
+```sh
+CITRON_FAST_TTFT=1 CITRON_DFLASH2_COST=890m-v2 CITRON_DFLASH2_LOOKUP=1 \
+  bin/citron --listen 127.0.0.1:8090 --model "$model" --draft "$draft_gguf" \
+  --loop2 "$adapter" --context-size 65536 --reasoning low --temperature 0
+```
+
+Pass the integer `loop_passes` on `/v1/chat/completions` or `/v1/completions` (including streaming). On this server it defaults to **1 on every request**. Set it to **2** to repeat layers 12–27 with learned mixers and LoRA, then use the universal coda on layers 28–39. This changes the target model, not just sampling. `reasoning_effort` is independent: an explicit 2 stays active even with `off`. No automatic retry or difficulty classification is performed.
+
+```sh
+curl -s http://127.0.0.1:8090/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"Qwen4-35B-A3B","messages":[{"role":"user","content":"Explain stable sorting."}],"loop_passes":2,"reasoning_effort":"low","max_tokens":512}'
+```
+
+`/props` advertises the supported values in `chat_template_caps.loop_passes`. The switchable server returns the selected value in final `timings.loop_passes`. Switching does not reload the weights, but **invalidates all live and parked prompt caches**: submit the full conversation and expect fresh prefill. Staying in the same mode retains normal cache behavior. Both modes reserve the second visit's recurrent and KV storage. As usual, changing sampler settings that require a different graph can trigger a rebuild.
+
+For a GPU audit, stop the server and run the following separately (the first command needs at least 4096 formatted input tokens):
+
+```sh
+diagnostics/check-loop2 "$model" "$adapter" "$long_prompt" "$draft_gguf"
+diagnostics/bench-qwen4-verifier --loop2 "$adapter" --context-size 8192 --prefill-batch 256 "$model" "$long_prompt"
+```
+
 ### Optional three-pass adapter
 
 Download Jason Titus’s [three-pass adapter](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B/resolve/1574631bdf25566d969a65292cc41234da4228c8/mlx/default_t3/loop_adapter_mlx.safetensors) and pass its path with `--looped /path/to/loop_adapter_mlx.safetensors`. Add `--draft "$draft_gguf"` to use DFlash2 with the three-pass target.
@@ -228,7 +254,7 @@ Use that base URL in your client. Get the model ID from `GET /v1/models` and sen
 
 To listen on another port, use `--listen 9000`. A port alone binds to loopback. Use `--listen HOST:PORT` to choose an address. The API accepts requests without authentication.
 
-Reasoning defaults to `high`. Use `--reasoning off|low|high|xhigh` to change it. Both decoders use the [sampling defaults recommended by Unsloth](https://unsloth.ai/docs/jp/moderu/qwen4), including temperature 1.0 with reasoning on and 0.7 with reasoning off. See `bin/citron --help` for all options.
+Reasoning defaults to `high`. Use `--reasoning off|low|high|xhigh` to change it. On `/v1/chat/completions`, `"reasoning_effort": "none"` is accepted as an alias for `"off"`. Both decoders use the [sampling defaults recommended by Unsloth](https://unsloth.ai/docs/jp/moderu/qwen4), including temperature 1.0 with reasoning on and 0.7 with reasoning off. See `bin/citron --help` for all options.
 
 ### Fixing Language Mixtures
 

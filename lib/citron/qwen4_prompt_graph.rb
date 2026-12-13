@@ -1,9 +1,11 @@
 require_relative 'qwen4'
+require_relative 'dual_coda'
 
 module Citron
   # Long-prompt groups share working memory among consecutive layers. A
   # speculative group also exposes one layer's features to the draft model.
   class Qwen4PromptGraph < Qwen4
+    include DualCodaGraph
     LOOP_MIXERS = [15,19,23,27].freeze
 
     # RADV exposes a 32-bit storage buffer range. Larger context allocations
@@ -13,9 +15,13 @@ module Citron
           model.metadata.values_at('qwen4exp.embedding_length','qwen4exp.hyper_connection.count','qwen4exp.expert_count') != [2048,4,256])
         raise ArgumentError, '--looped requires the 40-layer, four-stream Qwen4-35B-A3B'
       end
+      if looped.is_a?(DualCoda) && (capacity > 65_536 || ![32,128,256].include?(batch))
+        raise ArgumentError, 'Loop 2 requires context <= 65536 and batch 32, 128 or 256'
+      end
       options[:taps] = taps if taps
       options[:adapter] = looped if looped
-      sections = looped ? [[0...12,1],[12...28,3],[28...40,1]] : [[layers,1]]
+      core_visits = looped.is_a?(DualCoda) ? 2 : 3
+      sections = looped ? [[0...12,1],[12...28,core_visits],[28...40,1]] : [[layers,1]]
       groups = []
       sections.each do |section,visits|
         slices = []
@@ -30,7 +36,7 @@ module Citron
         slices = slices.flat_map { |slice| build_slice(model,slice,capacity,batch,options,visits) }
         slices.transpose.each_with_index do |pass,i|
           if i.positive?
-            # The entry uses the prelude output. All four mixers read the previous pass's exit.
+            # The entry uses the prelude output. Later groups read the previous pass's exit.
             pass.each { |g| g.reference = groups.last }
             pass.first.reference = anchor
           end
@@ -90,7 +96,11 @@ module Citron
       @tail_modes = self.class.tail_modes(batch,prompt_tokens)
       @shared_scratch = batch >= 1024 && !layers.empty?
       @retain_output = adapter && (layers.last == 11 || (layers.last == 27 && pass < 2))
-      if pass.positive?
+      if adapter.is_a?(DualCoda)
+        @second_visit = pass.positive?
+        @dual_exit = @second_visit && layers.last == 27
+        @dual = adapter if @second_visit || layers.first >= 28
+      elsif pass.positive?
         @bridge = 'workspace_entry' if layers.first == 12
         @bridge = "mixer.#{layers.first}" if LOOP_MIXERS.include?(layers.first)
       end
@@ -123,8 +133,9 @@ module Citron
     end
 
     def record_input_transform(ctx,width)
-      return unless @bridge
+      return unless @bridge || @second_visit
       Compute.link(ctx,@reference.ctx,@ref_row*4,@reference.output*4,width*8192*4)
+      return if @second_visit
       # Normalize four streams, project 8192 (or 16384) → 128 → 8192,
       # then apply the per-stream RMS match and learned residual gates.
       [4,8,512,4].each_with_index do |groups,phase|
@@ -154,6 +165,7 @@ module Citron
 
     def upload_extra_parameters(arena)
       super
+      @dual_data&.each { |addr,data| arena[addr*4,data.bytesize] = data }
       @bridge_data&.each { |addr,data| arena[addr*4,data.bytesize] = data }
       @tails&.each_value { |_,base,params,_| arena[base*4,params.bytesize] = params }
     end

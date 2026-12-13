@@ -85,8 +85,16 @@ module Citron
       app&.close
     end
 
-    def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: 8192,
+    def initialize(path, context_size:, draft: nil, looped: nil, loop2: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: 8192,
                    reasoning: Sampling::DEFAULT_EFFORT, seed: draft ? 42 : 1, max_output_tokens: nil, **sampling_options)
+      @loop_modes = looped ? [3] : [1]
+      if loop2
+        raise ArgumentError, '--loop2 and --looped are mutually exclusive' if looped
+        raise ArgumentError, '--loop2 requires --context-size 65536 or smaller' if context_size > 65_536
+        raise ArgumentError, '--loop2 requires Radeon 890M' unless Compute.probe_gpu(gpu_index).include?('Radeon 890M')
+        looped = DualCoda.new(loop2)
+        @loop_modes = [1,2]
+      end
       @reasoning, @seed, @max_output_tokens = reasoning, seed, max_output_tokens
       @sampling_options = sampling_options
       @defaults = Sampling.new(reasoning: reasoning, draft: draft, **sampling_options)
@@ -156,7 +164,7 @@ module Citron
       {role: 'model', model_alias: @name, model_path: File.basename(@model.path), total_slots: 1,
        modalities: {vision: false, audio: false, video: false},
        chat_template: @model.metadata['tokenizer.chat_template'],
-       chat_template_caps: {reasoning_effort_levels: Sampling::EFFORTS},
+       chat_template_caps: {reasoning_effort_levels: Sampling::EFFORTS, loop_passes: @loop_modes},
        default_generation_settings: {n_ctx: @capacity, params: {reasoning_effort: @reasoning, seed: @seed,
          n_predict: @max_output_tokens || -1, temperature: @defaults.temperature, reasoning_temperature: @defaults.reasoning_temperature,
          top_k: @defaults.top_k, top_p: @defaults.top_p, min_p: @defaults.min_p,
@@ -178,6 +186,11 @@ module Citron
       end
       raise ArgumentError, 'only text output is supported' if data['response_format'] && data['response_format'] != {'type'=>'text'}
       raise ArgumentError, 'frequency_penalty is unsupported' unless data.fetch('frequency_penalty',0) == 0
+      modes = @loop_modes || [1]
+      passes = data.fetch('loop_passes',modes.first)
+      unless passes.is_a?(Integer) && modes.include?(passes)
+        raise ArgumentError, "loop_passes must be one of: #{modes.join(', ')} (2 requires --loop2)"
+      end
       stream = data.fetch('stream',false)
       raise ArgumentError, 'stream must be boolean' unless [true,false].include?(stream)
       live_timings = data.fetch('timings_per_token', false)
@@ -192,6 +205,7 @@ module Citron
         effort = @reasoning
         effort = kwargs['enable_thinking'] ? 'high' : 'off' if kwargs.key?('enable_thinking')
         effort = data['reasoning_effort'] if data['reasoning_effort']
+        effort = 'off' if effort == 'none' # OpenAI-compatible clients such as dsh
       end
       sampling = Sampling.new(reasoning: effort, draft: @draft, **@sampling_options.merge(options))
       conversation = Chat.new(data['messages'], data.fetch('tools',[]), data.fetch('tool_choice','auto')) if chat
@@ -222,8 +236,9 @@ module Citron
       timings = Timings.new
       generate = proc do |&emit|
         @slot.synchronize do
-          reason, usage = run_completion(timings, ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key, &emit)
+          reason, usage = run_completion(timings, ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key, passes, &emit)
           stats = timings.to_h
+          stats[:loop_passes] = passes if modes.size > 1
           warn format("citron %s: prefill %d tokens (%.2f tok/s), %d cached; decode %d tokens (%.2f tok/s)",
                       base[:id], stats[:prompt_n], stats[:prompt_per_second], stats[:cache_n],
                       stats[:predicted_n], stats[:predicted_per_second])
@@ -277,14 +292,14 @@ module Citron
       res.body = JSON.generate(base.merge(choices: [choice.merge(index: 0, finish_reason: reason)], usage: usage, timings: stats))
     end
 
-    def run_completion(timings, ids, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key)
+    def run_completion(timings, ids, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key, passes)
       field = thinking ? :reasoning_content : :content
       emit = proc { |s| yield field,s }
       output = Output.new(stops, &emit)
       call_bytes = nil
       calls = 0
       reason = catch(:stop) do
-        @cache.generate(ids, limit, sampling: sampling, seed: seed, reuse: reuse, key: cache_key, timings: timings) do |id|
+        @cache.generate(ids, limit, sampling: sampling, seed: seed, reuse: reuse, key: cache_key, timings: timings, loop_passes: passes) do |id|
           timings.record_token
           if call_bytes && id == @tool_end
             body = call_bytes.force_encoding('UTF-8').scrub

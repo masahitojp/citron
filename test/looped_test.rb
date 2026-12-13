@@ -15,6 +15,37 @@ class LoopedTest < Minitest::Test
     def used_bytes = @words*4
   end
 
+  def test_dual_coda_visits_share_core_weights_but_not_state
+    model = Struct.new(:metadata).new({'qwen4exp.embedding_length'=>2048, 'qwen4exp.hyper_connection.count'=>4,
+                                      'qwen4exp.expert_count'=>256})
+    taps = [9,14,17,23,32]
+    groups = Group.groups(model,0...40,65536,256,looped:Citron::DualCoda.allocate,taps:taps)
+    assert_equal (0...28).to_a + (12...40).to_a,groups.flat_map(&:layers)
+    assert_equal taps,groups.flat_map(&:taps)
+    anchor = groups.find { |g| g.layers.last == 11 }
+    exit_group = groups.find { |g| g.layers.last == 27 }
+    groups.select { |g| g.pass == 1 }.each do |g|
+      assert_equal g.layers,g.owner.layers
+      assert_equal g.owner.used_bytes,g.start*4
+      assert_same(g.layers.first == 12 ? anchor : exit_group,g.reference)
+    end
+  end
+
+  def test_dual_coda_reasoning_phase_rolls_back_with_ple_history
+    embedding = Citron::DualCodaEmbedding.allocate
+    embedding.instance_variable_set(:@history,[1,2])
+    before = embedding.checkpoint
+    embedding.advance_history(Citron::DualCodaEmbedding::THINK_END)
+    assert_equal [[248069,1],true],embedding.checkpoint
+    embedding.restore(before)
+    embedding.advance_history(3)
+    assert_equal [[3,1],nil],embedding.checkpoint
+  end
+
+  def test_rejects_other_adapter_formats
+    assert_raises(ArgumentError) { Citron::DualCoda.new(__FILE__) }
+  end
+
   def test_three_pass_schedule_and_state
     model = Struct.new(:metadata).new({'qwen4exp.embedding_length'=>2048, 'qwen4exp.hyper_connection.count'=>4,
                                       'qwen4exp.expert_count'=>256})

@@ -30,7 +30,8 @@ class ServerTest < Minitest::Test
     req = Request.new(path, 'POST', JSON.generate(data))
     Citron::Vocab.stub(:tokens,[11,12]) do
       Citron::Vocab.stub(:piece, ->(_,i) { pieces.fetch(i) }) do
-        generate = lambda do |ids, limit, timings:, sampling:, seed:, **, &emit|
+        generate = lambda do |ids, limit, timings:, sampling:, seed:, loop_passes:, **, &emit|
+          @last_passes = loop_passes
           yield sampling, seed, limit if block_given?
           timings.start_prompt(ids.size - @cache.cached_tokens - (limit.zero? ? 1 : 0), @cache.cached_tokens)
           timings.finish_prompt
@@ -66,6 +67,43 @@ class ServerTest < Minitest::Test
       field = params.empty? ? 'reasoning_content' : 'content'
       assert_equal 'hello', JSON.parse(body).dig('choices', 0, 'message', field)
     end
+  end
+
+  def test_reasoning_none_is_an_alias_for_off
+    @server.instance_variable_set(:@reasoning, 'high')
+    base = {messages: [{role: 'user', content: 'Hi'}], chat_template_kwargs: {enable_thinking: true}}
+    [false, true].each do |stream|
+      status, body = request(base.merge(reasoning_effort: 'none', stream: stream), pieces: ['hello']) do |sampling, *|
+        assert_equal [0.7, 0.80, 1.5], [sampling.temperature, sampling.top_p, sampling.presence_penalty]
+      end
+      assert_equal 200, status
+      assert_includes body, '"content":"hello"'
+      refute_includes body, 'reasoning_content'
+    end
+    assert_equal 400, request(base.merge(reasoning_effort: 'unknown')).first
+  end
+
+  def test_loop_passes_are_per_request_and_validated_before_streaming
+    base = {messages:[{role:'user',content:'Hello'}]}
+    assert_equal 400, request(base.merge(loop_passes:2)).first
+    @server.instance_variable_set(:@loop_modes,[1,2])
+    [nil,0,3,2.0,'2',true].each do |bad|
+      status,body = request(base.merge(loop_passes:bad, stream:true))
+      assert_equal 400,status
+      assert_match(/loop_passes/,JSON.parse(body).dig('error','message'))
+    end
+    status,body = request(base.merge(loop_passes:2, stream:true,reasoning_effort:'off'))
+    assert_equal 200,status
+    assert_equal 2,@last_passes
+    assert_includes body,'"loop_passes":2'
+    status,body = request({prompt:'Hi'},'/v1/completions')
+    assert_equal 200,status
+    assert_equal 1,@last_passes
+    assert_equal 1,JSON.parse(body).dig('timings','loop_passes')
+    @server.instance_variable_set(:@loop_modes,[3])
+    assert_equal 400,request(base.merge(loop_passes:1)).first
+    assert_equal 200,request(base).first
+    assert_equal 3,@last_passes
   end
 
   def test_stop_across_utf8_and_token_boundaries

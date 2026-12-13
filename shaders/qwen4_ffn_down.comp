@@ -59,6 +59,11 @@ void main() {
         float gate=1.0/(1.0+exp(-uintBitsToFloat(w[p.shared_logit+257*t])));
         float mix=2*(1.0/(1.0+exp(-uintBitsToFloat(w[p.inject+t*p.inject_stride+block])/4.0)));
         uint at=(4*t+block)*p.emb+row;
+#ifdef DUAL_CODA
+        float correction=uintBitsToFloat(w[p.first_slot+t*p.emb+row]);
+        w[p.dest+at]=floatBitsToUint(uintBitsToFloat(w[p.residual+at])+mix*(routed+gate*v+correction));
+#else
         w[p.dest+at]=floatBitsToUint(uintBitsToFloat(w[p.residual+at])+mix*(routed+gate*v));
+#endif
     }
 }

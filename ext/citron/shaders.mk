@@ -306,6 +306,13 @@ all: build/qwen4_small_wmma.spv
 build/qwen4_small_wmma.spv: shaders/qwen4_dense_wmma.comp shaders/qwen4_matrix_half.glsl shaders/private_words.glsl | build
 	glslc --target-env=vulkan1.3 -DSMALL_TILE -O $< -o $@
 
-all: build/qwen4_loop.spv
+all: build/qwen4_loop.spv build/qwen4_dual.spv build/qwen4_dual_tiled.spv build/qwen4_dual_down.spv build/qwen4_dual_verify_down.spv
+build/qwen4_dual_tiled.spv: DUAL_FLAGS = -DTILED
+build/qwen4_dual.spv build/qwen4_dual_tiled.spv: shaders/qwen4_dual.comp | build
+	glslc --target-env=vulkan1.3 -O $(DUAL_FLAGS) $< -o $@
+build/qwen4_dual_verify_down.spv: DUAL_FLAGS = -DVERIFY_POSITIONS
+build/qwen4_dual_down.spv build/qwen4_dual_verify_down.spv: shaders/qwen4_ffn_down.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
+	glslc --target-env=vulkan1.3 -O -DDUAL_CODA $(DUAL_FLAGS) $< -o $@
+
 build/qwen4_loop.spv: shaders/qwen4_loop.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@

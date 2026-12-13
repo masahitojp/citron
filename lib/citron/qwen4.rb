@@ -169,6 +169,7 @@ module Citron
     end
 
     def variant_loader(shader)
+      return :add_wave32_variant if %w[qwen4_dual_down qwen4_dual_verify_down].include?(shader)
       return :add_wave32_variant if %w[qwen4_backbone_wmma qwen4_routed_wmma tile_matvec qwen4_ffn_verify_input qwen4_ffn_reuse_gate qwen4_ffn_verify_down qwen4_ffn_gate qwen4_ffn_down qwen4_ffn_gate_grouped qwen4_ffn_down_grouped qwen4_ffn_gate_rows4 qwen4_ffn_gate_expert_major qwen4_ffn_gate_stream qwen4_expert_fused qwen4_expert_serial qwen4_expert_gate qwen4_expert_down qwen4_expert_down_packed qwen4_control_gate qwen4_control_down].include?(shader)
       super
     end
@@ -957,16 +958,19 @@ module Citron
         route = [input,router,shared_router,logits,input_q,@emb]
         gates = [input_q,hidden_q,ids,gate.first,up.first,expert_stride(gate[1]),expert_stride(up[1]),sg.first,su.first,@emb,@table_offset,logits,routing]
         out = [hidden_q,ids,routing,logits+256,down.first,expert_stride(down[1]),sd.first,512,@table_offset,residual,injection,output,@emb,injection_stride]
+        # Fused FFN replaces the explicit branch addition and combination.
+        # Slot 14 is free on the non-grouped down kernels.
+        out << @correction if @correction
         verify = @saving_prefix && rows >= 2
         stages = [verify ? [prompt_kernel('qwen4_ffn_verify_input',[0,0]),257+@emb/32,route+[rows],(rows+3)/4] :
                            [prompt_kernel('qwen4_ffn_input'),257+@emb/64,route]]
         if verify && (rows >= 4 || @short_reuse)
           stages << [prompt_kernel('qwen4_ffn_plan'),1,[logits,ids,routing,rows],1]
           stages << [prompt_kernel('qwen4_ffn_reuse_gate',[gf,sgf]),16*9,gates]
-          stages << [prompt_kernel('qwen4_ffn_verify_down',[df,sdf]),@emb/8,out]
+          stages << [prompt_kernel(@correction ? 'qwen4_dual_verify_down' : 'qwen4_ffn_verify_down',[df,sdf]),@emb/8,out]
         else
           stages << [prompt_kernel('qwen4_ffn_gate',[gf,sgf]),16*9,gates]
-          stages << [prompt_kernel('qwen4_ffn_down',[df,sdf]),@emb/8,out]
+          stages << [prompt_kernel(@correction ? 'qwen4_dual_down' : 'qwen4_ffn_down',[df,sdf]),@emb/8,out]
         end
         stages
       end

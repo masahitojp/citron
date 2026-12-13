@@ -1,0 +1,60 @@
+#!/usr/bin/env ruby
+# Check the resident 1→2→1 switch against a server without the adapter.
+# Both sessions and cache keys are intentionally reused across transitions.
+require_relative '../lib/citron/prompt_cache'
+require 'digest'
+
+abort "Usage: #{$0} MODEL.gguf ADAPTER.safetensors LONG_PROMPT.txt [DRAFT.gguf]" unless ARGV.size.between?(3,4)
+$stdout.sync = true
+path,adapter,file,draft = ARGV
+abort 'Expected Radeon 890M' unless Citron::Compute.probe_gpu(nil).include?('Radeon 890M')
+model = Citron::GGUF.new(path)
+loop2 = Citron::DualCoda.new(adapter)
+vocab = Citron::Vocab.open(path)
+ENV['CITRON_FAST_TTFT'] = '1'
+sampling = Citron::Sampling.new(reasoning:'off',temperature:0,presence_penalty:0,draft:draft)
+
+module LoopAudit
+  class << self
+    attr_accessor :first
+  end
+  def step(id)
+    super.tap { LoopAudit.first ||= Digest::SHA256.hexdigest(audit_logits) }
+  end
+end
+Citron::Qwen4Verifier.prepend(LoopAudit)
+
+begin
+  ids = Citron::Vocab.tokens(vocab,sampling.format_prompt(File.binread(file)))
+  abort 'Need at least 4096 input tokens' if ids.size < 4096
+  cases = [482,33,40,64,512,4096].map { |n| ids.first(n) }
+  cases << ids.first(61) + [Citron::DualCodaEmbedding::THINK_END] + ids.last(5)
+  reference = {}
+  [nil,loop2].each do |adapter_weights|
+    cache = Citron::PromptCache.new(model,vocab,65_536,looped:adapter_weights,draft:draft,sessions:2)
+    begin
+      target = nil
+      (adapter_weights ? [2,1,2] : [1]).each do |passes|
+        cases.each_with_index do |input,i|
+          LoopAudit.first = nil
+          output = []
+          cache.generate(input,8,sampling:sampling,seed:42,reuse:i.zero?,key:'same',loop_passes:passes) { |id| output << id }
+          target ||= cache.instance_variable_get(:@target)
+          abort 'reloaded target' unless cache.instance_variable_get(:@target).equal?(target)
+          abort 'cross-mode hit' unless cache.cached_tokens.zero?
+          abort 'missing logits' unless LoopAudit.first
+          result = [LoopAudit.first,output]
+          reference[[passes,i]] ||= result
+          puts "#{passes} #{input.size} #{LoopAudit.first} #{output.inspect}"
+          abort "logits or token mismatch at #{passes}/#{i}" unless result == reference[[passes,i]]
+        end
+      end
+    ensure
+      cache.close
+    end
+  end
+  abort 'adapter had no effect' unless cases.each_index.any? { |i| reference[[1,i]] != reference[[2,i]] }
+  puts "#{cases.size} cases matched stock and repeated Loop 2 (first full logits and token IDs)"
+ensure
+  Citron::Vocab.close(vocab)
+end

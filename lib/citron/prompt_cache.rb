@@ -10,7 +10,8 @@ module Citron
     attr_reader :cached_tokens
 
     def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192)
-      @looped = Weights.loop_adapter(looped) if looped
+      @switchable = looped.is_a?(DualCoda)
+      @looped = @switchable ? looped : Weights.loop_adapter(looped) if looped
       @langfix = langfix
       @session_limit, @budget = sessions, ram_mib*1024**2
       @parked = []
@@ -29,9 +30,20 @@ module Citron
       @checkpoints = {}
     end
 
-    def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, &emit)
+    def generate(ids, limit, sampling:, seed:, reuse:, key: nil, timings: nil, loop_passes: 1, &emit)
       sampling = sampling.for_generation(@vocab, ids)
       bind(sampling,ids.size-1)
+      if @switchable
+        # Snapshots include recurrent, attention and speculative state. None
+        # of these may cross a mode change, even with the same session key.
+        if @loop_passes != loop_passes
+          @parked.clear
+          @checkpoints.clear
+          @drafter&.rewind(nil)
+          @loop_passes = loop_passes
+        end
+        @target.select_loop(loop_passes)
+      end
       boundary = ids.size - 1
       position = select_session(key,ids,boundary,reuse)
       unless position == @target.position
@@ -97,9 +109,10 @@ module Citron
     private
 
     def bind(sampling,prompt_tokens)
-      # Record the long-prompt schedules once; the same graphs accept short tails.
+      # Both switchable chains use the ordinary 890M batch. Only the fixed
+      # three-pass adapter needs the smaller long-prompt schedule.
       @prefill_batch ||= Qwen4.prefill_batch(@capacity, model: @model, capacity: @capacity,
-                                             verifier: !!@draft, looped: @looped, gpu_index: @gpu_index)
+                                             verifier: !!@draft, looped: @looped && !@switchable, gpu_index: @gpu_index)
       batch = @prefill_batch
       candidates = sampling.greedy_throughout? ? 1 : sampling.top_k
       key = [batch,candidates,sampling.presence_penalty,sampling.repetition_penalty]
