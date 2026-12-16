@@ -85,6 +85,29 @@ class VulkanTuningTest < Minitest::Test
     assert_equal 'qwen4_dense_wmma',dispatches.last.first
   end
 
+  def test_half_planes_change_only_the_projection_between_transposes
+    graph = Citron::Qwen4.allocate
+    def graph.prompt_kernel(name,*) = name
+    ops = []
+    {short_kernels:{},prefill_mix:{},mixer_down_q8:{},prompt_dispatches:ops,
+     variants:{[Citron::Qwen4::HALF_PLANES,0]=>7}}.each do |name,value|
+      graph.instance_variable_set("@#{name}",value)
+    end
+    [[256,2048,512,true],[256,2048,2048,true],[256,2048,8192,true],
+     [256,2048,128,false],[128,2048,8192,false],[256,1024,512,false]].each do |batch,cols,rows,eligible|
+      args = [10,0,20,cols,30,0,0,0,0,rows] + [0]*6
+      graph.instance_variable_set(:@batch,batch)
+      [false,true].each do |enabled|
+        graph.instance_variable_set(:@striped_half_planes,enabled)
+        ops.clear
+        graph.send(:schedule_projection,7,rows/4,args)
+        shader = enabled && eligible ? 'qwen4_half_planes_striped' : 'qwen4_half_planes_prompt'
+        transpose = ['qwen4_transpose_input',[10].pack('L').ljust(64,"\0"),batch*cols/1024,1]
+        assert_equal [transpose,[shader,args.pack('L16'),rows/16,batch/8],transpose],ops
+      end
+    end
+  end
+
   def test_cutoff_masks_keep_window_offsets_and_do_not_change_tail_schedules
     graph = Citron::Qwen4.allocate
     def graph.prompt_kernel(name,*) = name

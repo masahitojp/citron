@@ -10,7 +10,17 @@ layout(push_constant) uniform Params { uint x,qx,outvec,cols,a,b,residual,inv,ta
 
 // Each lane consumes the same pair of columns from a different block.
 void main() {
+#ifdef TOKEN_STRIPE
+    // Same grid and 16 x 8 output tiles. Walk adjacent token tiles before
+    // changing weight rows, keeping the same 16 weight rows hot in cache.
+    // TOKEN_STRIPE divides the 32 token tiles of a full 256-row prompt.
+    uint index=gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x;
+    uint tile=index/TOKEN_STRIPE;
+    uint first=(tile/gl_NumWorkGroups.x*TOKEN_STRIPE+index%TOKEN_STRIPE)*TOKENS;
+    uint row=tile%gl_NumWorkGroups.x*4*CHANNELS+gl_LocalInvocationIndex/32;
+#else
     uint first=gl_WorkGroupID.y*TOKENS,row=gl_WorkGroupID.x*4*CHANNELS+gl_LocalInvocationIndex/32;
+#endif
     uint lane=gl_LocalInvocationIndex%32,blocks=p.cols/32;
     float sums[CHANNELS][TOKENS];
     [[unroll]] for(uint r=0;r<CHANNELS;r++) [[unroll]] for(uint t=0;t<TOKENS;t++) sums[r][t]=0.0;

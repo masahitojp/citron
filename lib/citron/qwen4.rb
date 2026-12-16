@@ -670,7 +670,9 @@ module Citron
           address = [args[0]].pack('L').ljust(64,"\0")
           grid = @batch*args[3]/1024
           @prompt_dispatches << [transpose,address,grid,1]
-          @prompt_dispatches << [prompt_kernel('qwen4_half_planes_prompt'),args.pack('L16'),args[9]/16,@batch/8]
+          striped = @striped_half_planes && @batch == 256 && args[3] == 2048 && [512,2048,8192].include?(args[9])
+          shader = striped ? 'qwen4_half_planes_striped' : 'qwen4_half_planes_prompt'
+          @prompt_dispatches << [prompt_kernel(shader),args.pack('L16'),args[9]/16,@batch/8]
           @prompt_dispatches << [transpose,address,grid,1]
           return
         end

@@ -1,0 +1,60 @@
+#!/usr/bin/env ruby
+# Exercise only the two production shaders. Both use the same 16x8 output
+# tile, including the fallback shape. No caller-supplied SPIR-V or grids.
+require_relative '../lib/citron/qwen4'
+require 'json'
+
+vk = Citron::Compute
+abort 'Expected Radeon 890M' unless vk.probe_gpu(nil).include?('Radeon 890M')
+dir = File.expand_path('../build',__dir__)
+cols,batch,guard = 2048,256,256
+rng = Random.new(421)
+[128,512,2048,8192].product([false,true]).each do |rows,add|
+  inv = guard
+  x = inv+batch
+  weight = x+cols*batch
+  residual = weight+cols*rows/2
+  out = residual+rows*batch+guard
+  stride = rows*batch+2*guard
+  words = out+2*stride
+  vk.open(4*words,"#{dir}/prepare.spv",profile_decode:true) do |ctx,mem|
+    %w[prompt striped].each do |variant|
+      code = File.binread("#{dir}/qwen4_half_planes_#{variant}.spv")
+      vk.check(vk.add_kernel(ctx,code,code.bytesize))
+    end
+    mem[4*inv,4*(weight-inv)] = Array.new(weight-inv) { rng.rand(-1.0..1.0) }.pack('e*')
+    # Finite half pairs. Vary each row so transposed/duplicated tiles cannot hide.
+    (weight...residual).step(32768) do |at|
+      mem[4*at,4*32768] = Array.new(65536) { rng.rand(0x1800...0x4000)|(rng.rand(2)<<15) }.pack('S<*')
+    end
+    mem[4*residual,4*batch*rows] = Array.new(batch*rows) { rng.rand(-1.0..1.0) }.pack('e*')
+    fence = "\xa5".b*(guard*4)
+    mem[4*out,4*(words-out)] = "\xa5".b*(4*(words-out))
+    vk.check(vk.upload(ctx))
+    2.times do |i|
+      dst = out+i*stride+guard
+      gx,gy = rows/16,batch/8
+      raise 'Invalid grid' unless gx*16==rows && gy==32 && dst+batch*rows+guard<=words
+      args = [x,0,dst,cols,weight,0,add ? residual : 0,add ? inv : 0,0,rows].pack('L*').ljust(64,"\0")
+      vk.record_grid(ctx,i+1,args,gx,gy,1)
+    end
+    vk.output(ctx,4*out,4*(words-out))
+    vk.check(vk.finish(ctx))
+    buf = "\0"*16
+    samples = Array.new(9) do |r|
+      vk.check(vk.run(ctx))
+      abort 'Missing timestamps' unless vk.last_times(ctx,buf,2)==2
+      if r==0 || r==8
+        a,b = 2.times.map do |i|
+          start = out+stride*i
+          abort 'Guard changed' unless mem[start*4,4*guard]==fence && mem[(start+stride-guard)*4,4*guard]==fence
+          mem[(start+guard)*4,4*rows*batch]
+        end
+        abort "Different outputs: #{rows}, add=#{add}" unless a==b && !a.include?("\xa5".b*16)
+      end
+      buf.unpack('d2')
+    end
+    old,striped = samples.drop(2).transpose.map { |s| s.sort[3] }
+    puts JSON.generate(rows:rows,add:add,original_ms:old,striped_ms:striped)
+  end
+end

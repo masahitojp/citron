@@ -12,18 +12,24 @@ adapter = nil
 size = 2049
 repeats = 2
 modes = [0,1]
-mixer = false
+mixer = planes = false
 options = OptionParser.new do |o|
   o.banner = "Usage: #{$0} [options] MODEL.gguf DRAFT.gguf INPUT.txt ..."
   o.on('--tuned','Compare segmented v1 and tuned v2 instead of tiled and segmented') { modes = [1,2] }
   o.on('--mixer','Compare standard and compact mixer on segmented v2') { mixer = true }
+  o.on('--planes','Compare original and striped half planes on segmented v2') { planes = true }
   o.on('--tokens N',Integer) { |v| size = v }
   o.on('--repeats N',Integer) { |v| repeats = v }
   o.on('--loop2 FILE') { |v| adapter = v }
 end
 options.parse!
 abort options.to_s unless ARGV.size >= 3 && size.between?(257,65_500) && repeats.positive?
-abort 'Choose --mixer or --tuned' if mixer && modes.first != 0
+abort 'Choose one comparison' if [mixer,planes,modes.first != 0].count(true) > 1
+settings = lambda do |mode|
+  {segments:(mixer || planes) ? 2 : mode,
+   mixer:mixer ? mode==1 : ENV['CITRON_PREFILL_MIXER']=='1',
+   planes:planes ? mode==1 : ENV['CITRON_PREFILL_PLANES']=='1'}
+end
 abort 'Expected Radeon 890M' unless Citron::Compute.probe_gpu(nil).include?('Radeon 890M')
 abort 'Disable profiling for live timings' if ENV.keys.any? { |k| k.start_with?('CITRON_PROFILE') }
 path,draft,*files = ARGV
@@ -68,7 +74,8 @@ begin
   totals = Hash.new(0.0)
   repeats.times do |run|
     modes.rotate(run).each do |mode|
-      ENV['CITRON_PREFILL_SEGMENTS'] = mixer ? '2' : mode.to_s
+      ENV['CITRON_PREFILL_SEGMENTS'] = settings.call(mode)[:segments].to_s
+      ENV['CITRON_PREFILL_PLANES'] = mode.to_s if planes
       ENV['CITRON_PREFILL_MIXER'] = mode.to_s if mixer
       cache = Citron::PromptCache.new(model,vocab,65_536,draft:draft,looped:looped,sessions:1)
       begin
@@ -89,7 +96,7 @@ begin
             abort "Parity failure: #{key}" unless result == reference[key]
             elapsed = SegmentAudit.elapsed
             totals[[passes,mode]] += elapsed
-            puts JSON.generate(run:run,segments:mixer ? 2 : mode,mixer:ENV['CITRON_PREFILL_MIXER']=='1',input:index,passes:passes,tokens:size,prefill_tokens:size-1,
+            puts JSON.generate(run:run,**settings.call(mode),input:index,passes:passes,tokens:size,prefill_tokens:size-1,
                                seconds:elapsed,tps:(size-1)/elapsed,cpu_busy:1.0-(delta[3]+delta[4]).fdiv(delta.sum))
           end
         end
@@ -99,7 +106,7 @@ begin
     end
   end
   totals.each do |(passes,mode),s|
-    puts JSON.generate(passes:passes,segments:mixer ? 2 : mode,mixer:mixer ? mode==1 : ENV['CITRON_PREFILL_MIXER']=='1',
+    puts JSON.generate(passes:passes,**settings.call(mode),
                        effective_tps:(size-1)*repeats*inputs.size/s)
   end
 ensure
