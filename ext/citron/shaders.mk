@@ -201,7 +201,9 @@ build/qwen4_recurrent_pack.spv: shaders/wave_sum64.glsl shaders/private_words.gl
 build/qwen4_combine_norm.spv: shaders/wave_sum64.glsl
 build/qwen4_routed_wmma.spv: shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl
 
-all: build/qwen4_cutoff_prompt.spv
+all: build/qwen4_cutoff_prompt.spv build/qwen4_cutoff_masks.spv
+build/qwen4_cutoff_masks.spv: shaders/qwen4_cutoff.comp shaders/qwen4_cutoff_masks.glsl | build
+	glslc --target-env=vulkan1.3 -O -DPROMPT -DMASK_EMIT $< -o $@
 
 build/qwen4_cutoff_prompt.spv: shaders/qwen4_cutoff.comp | build
 	glslc --target-env=vulkan1.3 -O -DPROMPT $< -o $@

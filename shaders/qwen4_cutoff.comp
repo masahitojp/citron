@@ -107,6 +107,9 @@ void main() {
         barrier();
     }
 #ifdef PROMPT
+#ifdef MASK_EMIT
+#include "qwen4_cutoff_masks.glsl"
+#else
     // Emit scores above the cutoff in input order, then as many ties as fit.
     uint a=n*lane/256,b=n*(lane+1)/256,ng=0,ne=0;
     for(uint i=a;i<b;i++) {
@@ -123,6 +126,7 @@ void main() {
         if(v>threshold) w[selected+g++]=i;
         else if(v==threshold && e<p.keep) w[selected+e++]=i;
     }
+#endif
 #else
     if(lane==0) w[p.cutoff]=threshold;
 #endif

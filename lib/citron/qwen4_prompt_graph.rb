@@ -102,6 +102,8 @@ module Citron
         @segment_256 = %w[1 2].include?(ENV['CITRON_PREFILL_SEGMENTS'])
         @segment_tuned = ENV['CITRON_PREFILL_SEGMENTS'] == '2'
         @compact_mixer_inputs = {} if ENV['CITRON_PREFILL_MIXER'] == '1'
+        # Two 32-bit ballot words per lane cover at most 16,384 four-token pools.
+        @cutoff_masks = capacity <= 65_536 && ENV['CITRON_PREFILL_CUTOFF'] == '1'
       end
       @fast_prompt_tiles = prompt_tokens == :resident_890m && batch == 256 && ENV['CITRON_FAST_PROMPT_TILES'] == '1'
       @shared_scratch = batch >= 1024 && !layers.empty?

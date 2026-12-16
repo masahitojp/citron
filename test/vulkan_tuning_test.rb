@@ -85,6 +85,29 @@ class VulkanTuningTest < Minitest::Test
     assert_equal 'qwen4_dense_wmma',dispatches.last.first
   end
 
+  def test_cutoff_masks_keep_window_offsets_and_do_not_change_tail_schedules
+    graph = Citron::Qwen4.allocate
+    def graph.prompt_kernel(name,*) = name
+    ops = []
+    graph.instance_variable_set(:@prompt_dispatches,ops)
+    graph.instance_variable_set(:@pool_score_grids,{30=>[0,512,[30,10,20,30,40,512]]})
+    graph.instance_variable_set(:@partial_slots,{30=>64})
+    graph.instance_variable_set(:@strides,{30=>16384})
+    [[false,256],[true,256],[true,128]].each do |enabled,width|
+      graph.instance_variable_set(:@cutoff_masks,enabled)
+      graph.instance_variable_set(:@batch,width)
+      ops.clear
+      graph.send(:prompt_op,0,1,[31,30,50,60,40,512],0,width)
+      assert_equal width/32,ops.size
+      ops.each_slice(2).with_index do |(score,cutoff),i|
+        assert_equal 'qwen4_scores_matrix',score.first
+        expected = enabled && width==256 ? 'qwen4_cutoff_masks' : 'qwen4_cutoff_prompt'
+        assert_equal [expected,64,1],cutoff.values_at(0,2,3)
+        assert_equal [30,50,60,40,512,16384,i*64],cutoff[1].unpack('L7')
+      end
+    end
+  end
+
   def test_compact_mixer_only_changes_complete_full_batch_chains
     graph = Citron::Qwen4.allocate
     dispatches = []

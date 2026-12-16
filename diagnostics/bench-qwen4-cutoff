@@ -1,0 +1,68 @@
+#!/usr/bin/env ruby
+# Compare every selected pool index, including tie ordering, on synthetic scores.
+require_relative '../lib/citron/qwen4'
+require 'json'
+vk = Citron::Compute
+abort 'Expected Radeon 890M' unless vk.probe_gpu(nil).include?('Radeon 890M')
+dir = File.expand_path('../build',__dir__)
+rng = Random.new(42)
+rows,keep,stride = 256,512,16384
+positions = rows*stride
+output = positions+rows
+words = rows*(keep+2)
+vk.open((output+2*words)*4,"#{dir}/prepare.spv",profile_decode:true) do |ctx,mem|
+  %w[prompt masks].each do |name|
+    code = File.binread("#{dir}/qwen4_cutoff_#{name}.spv")
+    vk.check(vk.add_kernel(ctx,code,code.bytesize))
+  end
+  patterns = [Array.new(stride) { rng.rand*30 },Array.new(stride) { rng.rand(16).to_f },
+              Array.new(stride,0.0),Array.new(stride,1.0),Array.new(stride) { rng.rand*1e-12 }]
+  fixtures = []
+  rows.times do |i|
+    values = patterns[i < 16 ? i%patterns.size : 0].rotate(i*19).pack('e*')
+    fixtures << values.unpack('e*') if i < patterns.size
+    mem[i*stride*4,stride*4] = values
+  end
+  lengths = [2048,8192,24576,40960,49152,65536]
+  vk.check(vk.upload(ctx))
+  vk.input(ctx,positions*4,rows*4)
+  2.times do |k|
+    dest = output+words*k
+    args = [0,dest,dest+rows*(keep+1),positions,keep,stride,0].pack('L*').ljust(64,"\0")
+    vk.record_grid(ctx,k+1,args,rows,1,1)
+  end
+  vk.output(ctx,output*4,2*words*4)
+  vk.check(vk.finish(ctx))
+  buf = "\0"*16
+  lengths.each do |len|
+    mem[positions*4,rows*4] = (len-rows...len).to_a.pack('L*')
+    times = Array.new(11) do |run|
+      vk.check(vk.run(ctx))
+      abort 'Missing timestamps' unless vk.last_times(ctx,buf,2)==2
+      a,b = 2.times.map { |k| mem[(output+words*k)*4,words*4].unpack('L*') }
+      rows.times do |i|
+        count = [(len-rows+i+1)/4,keep].min+1
+        index = i*(keep+1)
+        last = rows*(keep+1)+i
+        abort "Mismatch at #{len}, row #{i}" unless a[index,count]==b[index,count] && a[last]==b[last]
+        next unless run.zero? && i < fixtures.size
+        length = len-rows+i+1
+        pools = length/4
+        scores = fixtures[i].first(pools)
+        expected = if pools <= keep
+                     (0...pools).to_a
+                   else
+                     cutoff = scores.sort[-keep]
+                     above = scores.each_index.select { |j| scores[j] > cutoff }
+                     ties = scores.each_index.select { |j| scores[j] == cutoff }
+                     above + ties.first(keep-above.size)
+                   end
+        abort "Reference mismatch #{len}, row #{i}" unless b[index,count]==expected+[pools] &&
+          b[last]==4*(count-1)+length%4-1
+      end
+      buf.unpack('d2')
+    end
+    old,new_ms = times.drop(2).transpose.map { |t| t.sort[4] }
+    puts JSON.generate(context:len,rows:rows,original_ms:old,masks_ms:new_ms)
+  end
+end

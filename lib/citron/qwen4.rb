@@ -392,7 +392,8 @@ module Citron
             super(0,score_groups,score_args,start,n)
           end
           params = [scores,args[2],args[3],args[4],args[5],@strides.fetch(scores),start]
-          @prompt_dispatches << [prompt_kernel('qwen4_cutoff_prompt'),params.pack('L*').ljust(64,"\0"),n,1]
+          cutoff = @cutoff_masks && @batch == 256 ? 'qwen4_cutoff_masks' : 'qwen4_cutoff_prompt'
+          @prompt_dispatches << [prompt_kernel(cutoff),params.pack('L*').ljust(64,"\0"),n,1]
         end
         return
       end
