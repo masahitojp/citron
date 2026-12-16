@@ -23,7 +23,11 @@ ExecStart=%h/src/citron/bin/citron \
   --loop2 %h/models/Qwen4-35B-A3B-Loop.safetensors \
   --context-size 65536 \
   --reasoning low --temperature 0 --presence-penalty 0 \
-  --cache-sessions 2 --cache-ram 1536
+  --cache-sessions 8 --cache-ram 8192 \
+  --warmup --cache-log --metrics
+# Only poll readiness. Do not send an extra chat request from ExecStartPost.
+TimeoutStartSec=150
+ExecStartPost=/usr/bin/curl --silent --head --output /dev/null --fail --retry 120 --retry-delay 1 --retry-connrefused --max-time 5 http://127.0.0.1:8090/ready
 KillSignal=SIGINT
 TimeoutStopSec=30
 Nice=5

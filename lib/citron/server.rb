@@ -5,11 +5,34 @@ require_relative '../citron'
 require_relative 'chat'
 require_relative 'loop_policy'
 require_relative 'prompt_cache'
+require_relative 'server_metrics'
+require_relative 'prompt_trace'
 
 module Citron
   class Server
     class Timings
       attr_reader :predicted_n
+
+      def initialize
+        @received = clock
+      end
+
+      def enqueue
+        @queued = clock
+      end
+
+      def acquired
+        @queue_ms = (clock-@queued).round(3)
+      end
+
+      def content
+        @first_content_ms ||= (clock-@received).round(3)
+      end
+
+      def latency
+        {queue_ms:@queue_ms, ttft_ms:@ttft_ms, first_content_ms:@first_content_ms,
+         elapsed_ms:(clock-@received).round(3)}
+      end
 
       def start_prompt(fresh, cached)
         @prompt_n, @cache_n = fresh, cached
@@ -24,6 +47,7 @@ module Citron
       def record_token
         @predicted_n += 1
         @last_token = clock
+        @ttft_ms ||= (@last_token-@received).round(3)
       end
 
       def to_h
@@ -87,6 +111,7 @@ module Citron
     end
 
     def initialize(path, context_size:, draft: nil, looped: nil, loop2: nil, loop_auto: false, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: 8192,
+                   warmup: false, metrics: false, cache_log: false, prefix_cache: false, adaptive_checkpoints: false,
                    reasoning: Sampling::DEFAULT_EFFORT, seed: draft ? 42 : 1, max_output_tokens: nil, **sampling_options)
       raise ArgumentError, '--loop-auto requires --loop2' if loop_auto && !loop2
       @loop_auto = loop_auto
@@ -107,14 +132,26 @@ module Citron
       @name = @model.metadata.fetch('general.name', File.basename(path, '.gguf'))
       @draft, @gpu_index = draft, gpu_index
       @vocab = Vocab.open(path)
+      if prefix_cache
+        starts = Vocab.tokens(@vocab,'<|im_start|>')
+        @prefix_start = starts.first if starts.size == 1
+      end
       @end_thinking = Vocab.tokens(@vocab, '</think>').fetch(0)
       @tool_start, @tool_end = %w[<tool_call> </tool_call>].map { |s| Vocab.tokens(@vocab,s).fetch(0) }
-      @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,sessions:cache_sessions,ram_mib:cache_ram)
+      @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,sessions:cache_sessions,ram_mib:cache_ram,
+                               adaptive_checkpoints:adaptive_checkpoints)
       @slot = Mutex.new
+      @warming = warmup
+      @cache_log = cache_log
+      @prompt_trace = PromptTrace.new(@vocab) if cache_log
+      @cache.trace_cache = cache_log || metrics
+      @metrics = ServerMetrics.new(@cache.cache_usage) if metrics
       @created = Time.now.to_i
     end
 
     def close
+      @warmup_thread&.value
+    ensure
       @cache.close
       Vocab.close(@vocab)
     end
@@ -123,7 +160,17 @@ module Citron
       server = WEBrick::HTTPServer.new(BindAddress: host, Port: port, DocumentRoot: ui, AccessLog: [],
         DirectoryIndex: ['index.html'], MimeTypes: WEBrick::HTTPUtils::DefaultMimeTypes.merge(
           'webmanifest'=>'application/manifest+json', 'mjs'=>'application/javascript', 'wasm'=>'application/wasm'))
-      %w[/v1 /props /slots /health /tools].each do |prefix|
+      if @warming
+        server.config[:StartCallback] = proc do
+          @warmup_thread = Thread.new do
+            warmup
+          rescue StandardError
+            server.shutdown
+            raise
+          end
+        end
+      end
+      %w[/v1 /props /slots /health /ready /metrics /tools].each do |prefix|
         server.mount_proc(prefix) { |req,res| handle(req,res) }
       end
       server
@@ -136,6 +183,13 @@ module Citron
       model = {id: @name, object: 'model', created: @created, owned_by: 'citron'}
       result = case route
                when '/health' then {status: 'ok'}
+               when '/ready'
+                 res.status = 503 if @warming
+                 {status: @warming ? 'warming' : 'ready', model_loaded: @cache.loaded?,
+                  draft_loaded: !!@draft && @cache.loaded?, warmup_ms: @warmup_ms}
+               when '/metrics'
+                 return error(res,404,'Metrics disabled') unless @metrics
+                 @metrics.snapshot.merge(busy:@slot.locked?)
                when '/props' then properties
                when '/tools' then []
                when '/slots' then [{id: 0, is_processing: @slot.locked?, n_ctx: @capacity}]
@@ -143,6 +197,7 @@ module Citron
                when "/v1/models/#{@name}" then model
                when '/v1/chat/completions', '/v1/completions'
                  return error(res, 405, 'Use POST') unless method == 'POST'
+                 return error(res,503,'Model warming up','not_ready') if @warming
                  return error(res, 415, 'Expected application/json') unless req['content-type'].to_s.split(';').first == 'application/json'
                  data = JSON.parse(req.body.to_s)
                  raise ArgumentError, 'expected a JSON object' unless data.is_a?(Hash)
@@ -163,6 +218,16 @@ module Citron
 
     private
 
+    def warmup
+      @slot.synchronize do
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        @cache.warmup(@defaults,@seed,@loop_modes.first)
+        @warmup_ms = ((Process.clock_gettime(Process::CLOCK_MONOTONIC)-started)*1000).round(3)
+        warn "citron warmup complete: #{@warmup_ms} ms"
+        @warming = false
+      end
+    end
+
     def properties
       {role: 'model', model_alias: @name, model_path: File.basename(@model.path), total_slots: 1,
        modalities: {vision: false, audio: false, video: false},
@@ -181,6 +246,7 @@ module Citron
     end
 
     def completion(res, data, chat, conversation_id)
+      timings = Timings.new
       raise ArgumentError, 'only one choice is supported' unless data.fetch('n',1) == 1
       if data['logprobs'] || (data['logit_bias'] && data['logit_bias'] != {}) || data['echo'] || data['suffix']
         raise ArgumentError, 'log probabilities, logit bias, echo and suffix are unsupported'
@@ -250,11 +316,42 @@ module Citron
       raise ArgumentError, 'prompt_cache_key must be a string' unless cache_key.nil? || cache_key.is_a?(String)
       reuse = data.fetch('cache_prompt',true)
       raise ArgumentError, 'cache_prompt must be boolean' unless [true,false].include?(reuse)
-      timings = Timings.new
-      generate = proc do |&emit|
+      if @prompt_trace
+        shape = @prompt_trace.describe(ids,chat ? data['messages'] : nil,conversation&.tools,cache_key)
+        shape.merge!(stream:stream, reasoning_effort:effort, loop_passes:passes, reuse:reuse)
+      end
+      prefix = conversation.prefix_length(ids,@prefix_start) if chat && @prefix_start && reuse
+      generate = proc do |heartbeat=nil, &emit|
+        timings.enqueue
         @slot.synchronize do
-          reason, usage = run_completion(timings, ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key, passes, &emit)
+          timings.acquired
+          heartbeat&.call # Don't start a queued request if the client has gone.
+          begin
+            reason, usage = run_completion(timings, ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key, passes, heartbeat, prefix, &emit)
+          rescue StandardError => error
+            # Capture before releasing the slot; the next request replaces the trace.
+            if @cache_log || @metrics
+              trace = @cache.diagnostics || {}
+              @metrics&.interrupted(trace,@cache.cache_usage)
+              if @cache_log
+                event = error.is_a?(PromptCache::ClientDisconnected) ? 'disconnect' : 'failure'
+                details = trace.merge(timings.latency).merge(event:event, input:shape, loaded:@cache.loaded?, error:(error.cause || error).class.name)
+                warn "citron #{base[:id]} interrupted: #{JSON.generate(details)}"
+              end
+            end
+            raise
+          end
           stats = timings.to_h
+          if @cache_log || @metrics
+            stats.merge!(timings.latency)
+            trace = @cache.diagnostics
+            usage_stats = @cache.cache_usage
+            @metrics&.record(stats,trace,usage_stats)
+            if @cache_log
+              details = trace.merge(usage_stats).merge(stats.slice(:queue_ms,:ttft_ms,:first_content_ms,:elapsed_ms,:prompt_ms,:predicted_ms,:cache_n,:prompt_n))
+              warn "citron #{base[:id]} cache: #{JSON.generate(details.merge(loop_passes:passes,input:shape))}"
+            end
+          end
           stats[:loop_passes] = passes if modes.size > 1
           stats.merge!(loop_reason:loop_reason, loop_failures:failures, reasoning_effort:effort) if loop_reason
           warn format("citron %s: prefill %d tokens (%.2f tok/s), %d cached; decode %d tokens (%.2f tok/s)",
@@ -270,12 +367,33 @@ module Citron
       end
     end
 
+    # Narrow the cancellation signal to a failed transport write. In
+    # particular, do not classify arbitrary IOErrors inside inference as EOF.
+    def write_event(socket, data)
+      socket.write(data)
+    rescue Errno::EPIPE, Errno::ECONNRESET, Errno::ECONNABORTED, Errno::ETIMEDOUT, IOError
+      raise PromptCache::ClientDisconnected
+    end
+
+    # SSE comments are not completion events. Probe only between completed
+    # GPU batches; never interrupt a dispatch or read from the HTTP socket.
+    def stream_heartbeat(socket)
+      last = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      lambda do
+        now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        if now-last >= 1.0
+          write_event(socket,": keep-alive\n\n")
+          last = now
+        end
+      end
+    end
+
     def stream_response(res, base, chat, include_usage, live_timings, generate)
       res['Content-Type'] = 'text/event-stream'
       res['Cache-Control'] = 'no-cache'
       res.chunked = true
       res.body = proc do |socket|
-        send_event = ->(obj) { socket.write("data: #{JSON.generate(obj)}\n\n") }
+        send_event = ->(obj) { write_event(socket,"data: #{JSON.generate(obj)}\n\n") }
         chunk = lambda do |field, value, finish, stats = nil|
           choice = chat ? {delta: field ? {field=>value} : {}} : {text: value || ''}
           event = base.merge(choices: [choice.merge(index: 0, finish_reason: finish)])
@@ -283,16 +401,20 @@ module Citron
           send_event.call(event)
         end
         chunk.call(:role, 'assistant', nil) if chat
-        reason, usage, stats = generate.call { |field,value| chunk.call(field, value, nil, live_timings && live_timings.to_h) }
+        reason, usage, stats = generate.call(stream_heartbeat(socket)) { |field,value| chunk.call(field, value, nil, live_timings && live_timings.to_h) }
         chunk.call(nil,nil,reason,stats)
         send_event.call(base.merge(choices: [], usage: usage, timings: stats)) if include_usage
-        socket.write("data: [DONE]\n\n")
-      rescue Errno::EPIPE, Errno::ECONNRESET, IOError
-        # Closing the browser stream unwinds the active GPU request.
+        write_event(socket,"data: [DONE]\n\n")
+      rescue PromptCache::ClientDisconnected
+        @metrics&.disconnected
       rescue StandardError => e
         warn "citron: #{e.full_message}"
-        send_event.call(error: {type: 'server_error', message: 'Inference failed'})
-        socket.write("data: [DONE]\n\n")
+        begin
+          send_event.call(error: {type: 'server_error', message: 'Inference failed'})
+          write_event(socket,"data: [DONE]\n\n")
+        rescue PromptCache::ClientDisconnected
+          @metrics&.disconnected
+        end
       end
     end
 
@@ -310,14 +432,17 @@ module Citron
       res.body = JSON.generate(base.merge(choices: [choice.merge(index: 0, finish_reason: reason)], usage: usage, timings: stats))
     end
 
-    def run_completion(timings, ids, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key, passes)
+    def run_completion(timings, ids, limit, seed, sampling, stops, conversation, thinking, reuse, cache_key, passes, heartbeat, prefix)
       field = thinking ? :reasoning_content : :content
-      emit = proc { |s| yield field,s }
+      emit = proc do |s|
+        timings.content if field == :content && !s.empty?
+        yield field,s
+      end
       output = Output.new(stops, &emit)
       call_bytes = nil
       calls = 0
       reason = catch(:stop) do
-        @cache.generate(ids, limit, sampling: sampling, seed: seed, reuse: reuse, key: cache_key, timings: timings, loop_passes: passes) do |id|
+        @cache.generate(ids, limit, sampling: sampling, seed: seed, reuse: reuse, key: cache_key, timings: timings, loop_passes: passes, heartbeat: heartbeat, prefix: prefix) do |id|
           timings.record_token
           if call_bytes && id == @tool_end
             body = call_bytes.force_encoding('UTF-8').scrub

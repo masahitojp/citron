@@ -58,6 +58,11 @@ parser = OptionParser.new do |opts|
   opts.on('--repetition-penalty N', '--repetition-penaly N', Float, 'Repetition penalty for recent tokens (default 1)') { |v| request_defaults[:repetition_penalty] = v }
   opts.separator ''
   opts.separator 'Server options (--listen)'
+  opts.on('--warmup', 'Load and run the default graph before accepting inference') { server_options[:warmup] = true }
+  opts.on('--adaptive-checkpoints', 'Use spare cache RAM for denser Radeon 890M rollback points') { server_options[:adaptive_checkpoints] = true }
+  opts.on('--prefix-cache', 'Checkpoint the shared chat header and leading system turns on Radeon 890M') { server_options[:prefix_cache] = true }
+  opts.on('--cache-log', 'Log cache decisions and request latency as JSON') { server_options[:cache_log] = true }
+  opts.on('--metrics', 'Expose aggregate inference statistics at GET /metrics') { server_options[:metrics] = true }
   opts.on('--cache-sessions N', Integer, 'Cached sessions including the active one (default 4)') do |v|
     raise OptionParser::InvalidArgument, 'cache-sessions must be positive' unless v.positive?
     server_options[:cache_sessions] = v

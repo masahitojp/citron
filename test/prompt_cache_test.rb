@@ -10,6 +10,7 @@ class PromptCacheTest < Minitest::Test
       @tokens, @rows = [], []
     end
     def position = @tokens.size
+    def step(id) = nil
     def state_bytes = 16
     def draft_buffers = []
     def kv_bytes(n) = 8*n
@@ -38,8 +39,8 @@ class PromptCacheTest < Minitest::Test
     @sampling = Citron::Sampling.new
   end
 
-  def with_cache(sessions: 4, ram_mib: 8192)
-    cache = Citron::PromptCache.new(nil,nil,32768,sessions:sessions,ram_mib:ram_mib)
+  def with_cache(sessions: 4, ram_mib: 8192, adaptive:false)
+    cache = Citron::PromptCache.new(nil,nil,32768,sessions:sessions,ram_mib:ram_mib,adaptive_checkpoints:adaptive)
     open = ->(*, **, &ready) { ready.call(Target.new) }
     Citron::Compute.stub(:probe_gpu, 'AMD Radeon 890M') do
       Citron::Qwen4Verifier.stub(:open, open) { yield cache }
@@ -189,6 +190,274 @@ class PromptCacheTest < Minitest::Test
     end
   end
 
+  def test_trace_distinguishes_matching_tokens_from_restorable_state
+    with_cache do |cache|
+      cache.trace_cache = true
+      ids = (0...17000).to_a
+      warm(cache,ids,'private')
+      assert_equal ['load','empty'],cache.diagnostics.values_at(:graph,:reason)
+      ids[12000] = -1
+      assert_equal 8192,warm(cache,ids,'private')
+      assert_equal ['reuse','active','checkpoint',12000,3808],
+                   cache.diagnostics.values_at(:graph,:source,:reason,:common_prefix,:recomputed)
+      refute_includes cache.diagnostics.inspect,'private'
+      warm(cache,ids,'other')
+      assert_equal 'no_matching_session',cache.diagnostics[:reason]
+      warm(cache,ids,'private')
+      assert_equal ['parked','continuation',0],cache.diagnostics.values_at(:source,:reason,:recomputed)
+      warm(cache,ids,'private',reuse:false)
+      assert_equal 'disabled',cache.diagnostics[:reason]
+      assert_equal 2,cache.cache_usage[:sessions]
+    end
+  end
+
+  def test_trace_counts_evictions_and_oversized_entries
+    with_cache(sessions:2) do |cache|
+      cache.trace_cache = true
+      %w[A B C].each { |key| warm(cache,[1,2,3],key) }
+      assert_equal [1,0],cache.diagnostics.values_at(:evictions,:budget_evictions)
+      assert_equal 2,cache.cache_usage[:sessions]
+    end
+    with_cache(ram_mib:0) do |cache|
+      cache.trace_cache = true
+      %w[A B].each { |key| warm(cache,[1,2,3],key) }
+      assert_equal [1,48],cache.diagnostics.values_at(:park_skipped,:required_bytes)
+      assert_equal 0,cache.cache_usage[:used_bytes]
+    end
+  end
+
+  def interrupt(cache, error)
+    @sampling.stub(:sample,42) do
+      Citron::Vocab.stub(:eog?,false) do
+        cache.generate([1,2,3],1,sampling:@sampling,seed:1,reuse:true) { raise error }
+      end
+    end
+  end
+
+  def prefix_warm(cache, ids, key=nil, reuse:true, prefix:1300)
+    cache.generate(ids,0,sampling:@sampling,seed:1,reuse:reuse,key:key,prefix:prefix)
+    cache.cached_tokens
+  end
+
+  def test_adaptive_prefill_does_not_enable_speculative_window_for_sampling
+    draft = Struct.new(:taps).new([])
+    def draft.run(**) = yield(self)
+    def draft.state_bytes = 8
+    def draft.rewind(*) = nil
+    def draft.inject(*,**) = nil
+    def draft.snapshot = nil
+    def draft.flush_injection = nil
+    sampling = Citron::Sampling.new(temperature:0.5)
+    open = ->(*, **, &ready) { ready.call(Target.new) }
+    cache = Citron::PromptCache.new(nil,nil,32768,draft:'draft',adaptive_checkpoints:true)
+    cache.trace_cache = true
+    decode = ->(*args) { assert_nil args.last; [1,1,0,0] }
+    Citron::Compute.stub(:probe_gpu,'AMD Radeon 890M') do
+      Citron::Qwen4Verifier.stub(:open,open) do
+        Citron::DraftGraph.stub(:new,draft) do
+          Citron::DFlash2.stub(:decode,decode) do
+            sampling.stub(:sample,42) do
+              cache.generate([1]*6000,1,sampling:sampling,seed:1,reuse:true) { }
+            end
+          end
+        end
+      end
+    end
+    assert_equal 2,cache.diagnostics[:adaptive_saved]
+  ensure
+    cache&.close
+  end
+
+  def test_adaptive_restore_matches_only_the_unchanged_prefix
+    with_cache(adaptive:true) do |cache|
+      cache.trace_cache = true
+      ids = [1]*15_000
+      assert_equal 0,prefix_warm(cache,ids,'a',prefix:9746)
+      assert_equal 2048,cache.diagnostics[:adaptive_spacing]
+      assert_equal 6,cache.diagnostics[:adaptive_saved]
+      warm(cache,[3]*90,'b')
+      assert_equal 12_288,prefix_warm(cache,[1]*12_803+[2]*1200,'a',prefix:9746)
+      assert_equal 'parked',cache.diagnostics[:source]
+      assert cache.diagnostics[:adaptive_hit]
+      assert_equal 515,cache.diagnostics[:recomputed]
+      assert_equal 9728,prefix_warm(cache,[1]*10_000+[4]*500,'a',prefix:9746)
+      refute cache.diagnostics[:adaptive_hit]
+      assert_equal 0,warm(cache,ids,'a',reuse:false)
+      refute cache.diagnostics[:adaptive_saved]
+    end
+  end
+
+  def test_adaptive_grid_reserves_regular_suffix_and_final_snapshots
+    # At 15000 rows there are three normal points and either 6 or 2 extras.
+    [[9,2048,6144],[5,4096,4096],[4,nil,0]].each do |slots,width,expected|
+      with_cache(adaptive:true,sessions:1) do |cache|
+        cache.trace_cache = true
+        cache.instance_variable_set(:@budget,slots*16)
+        warm(cache,[1]*15_001)
+        assert_equal [width],[cache.diagnostics[:adaptive_spacing]]
+        assert_operator cache.cache_usage[:used_bytes],:<=,slots*16
+        assert_equal 15_000,warm(cache,[1]*15_001)
+        assert_equal expected,warm(cache,[1]*6600+[2]*500)
+      end
+    end
+  end
+
+  def test_optional_parked_points_yield_to_another_sessions_header
+    with_cache(adaptive:true) do |cache|
+      cache.trace_cache = true
+      # Park 15000 rows plus one terminal state and nine checkpoints.
+      # Only one more snapshot fits without reclaiming optional points.
+      budget = 15_000*16 + 11*16
+      cache.instance_variable_set(:@budget,budget)
+      ids = [1]*15_001
+      warm(cache,ids,'a')
+      assert_equal 6,cache.diagnostics[:adaptive_saved]
+      prefix_warm(cache,[2]*6000,'b')
+      assert_equal 0,cache.diagnostics[:evictions]
+      assert_operator cache.cache_usage[:used_bytes],:<=,budget
+      assert_equal 1280,prefix_warm(cache,[2]*1300+[4]*500,'b')
+      assert_equal 15_000,warm(cache,ids,'a')
+      assert_operator cache.cache_usage[:used_bytes],:<=,budget
+    end
+  end
+
+  def test_adaptive_grid_never_splits_an_unaligned_continuation
+    with_cache(adaptive:true) do |cache|
+      warm(cache,[1]*334,'a')
+      assert_equal 333,warm(cache,[1]*15_000,'a')
+      assert_equal 12_288,warm(cache,[1]*12_900+[2]*200,'a')
+      assert_equal 0,warm(cache,[1]*6500+[3]*100,'a')
+    end
+  end
+
+  def test_chat_prefix_survives_growth_and_parked_short_match_filter
+    with_cache do |cache|
+      cache.trace_cache = true
+      header = [1]*1300
+      first = header + [2]*6500
+      assert_equal 0,prefix_warm(cache,first)
+      assert_equal first.size-1,prefix_warm(cache,first+[3]*2400)
+      assert_equal 0,prefix_warm(cache,[7]*2000)
+      assert_equal 1280,prefix_warm(cache,header+[4]*500)
+      assert_equal 'parked',cache.diagnostics[:source]
+      assert cache.diagnostics[:prefix_hit]
+      assert_equal 20,cache.diagnostics[:recomputed]
+      assert_equal 0,prefix_warm(cache,[1]*1279+[5]*1800)
+    end
+  end
+
+  def test_chat_prefix_does_not_cross_keys_or_override_reuse
+    with_cache do |cache|
+      header = [1]*1300
+      assert_equal 0,prefix_warm(cache,header+[2]*800,'a')
+      assert_equal 0,prefix_warm(cache,header+[3]*800,'b')
+      assert_equal 1280,prefix_warm(cache,header+[4]*800,'a')
+      assert_equal 0,prefix_warm(cache,header+[5]*800,'a',reuse:false)
+      assert_equal 0,prefix_warm(cache,header+[6]*800,'a')
+    end
+  end
+
+  def test_chat_prefix_does_not_displace_regular_or_final_points
+    with_cache(sessions:1) do |cache|
+      # Fake Target snapshots cost 16 bytes. Leave room only for the
+      # regular 8192 point, suffix fallback and final checkpoint.
+      cache.instance_variable_set(:@budget,48)
+      ids = [1]*10_001
+      prefix_warm(cache,ids)
+      assert_equal 3,cache.cache_usage[:checkpoints]
+      assert_equal 10_000,prefix_warm(cache,ids)
+      assert_equal 8192,prefix_warm(cache,[1]*8500+[3]*1501)
+      assert_equal 0,prefix_warm(cache,[1]*1300+[2]*800)
+    end
+  end
+
+  def test_chat_prefix_requires_room_and_an_aligned_schedule
+    with_cache(ram_mib:0) do |cache|
+      prefix_warm(cache,[1]*2500)
+      assert_equal 0,prefix_warm(cache,[1]*1300+[2]*1000)
+    end
+    with_cache(sessions:1) do |cache|
+      warm(cache,[1]*334)
+      assert_equal 333,prefix_warm(cache,[1]*2500)
+      assert_equal 0,prefix_warm(cache,[1]*1300+[2]*1000)
+    end
+  end
+
+  def test_prefill_disconnect_rewinds_to_last_completed_checkpoint
+    with_cache do |cache|
+      cache.trace_cache = true
+      ids = Array.new(20_000,1)
+      checks = 0
+      heartbeat = lambda do
+        checks += 1
+        raise Citron::PromptCache::ClientDisconnected if checks == 3
+      end
+      assert_raises(Citron::PromptCache::ClientDisconnected) do
+        cache.generate(ids,1,sampling:@sampling,seed:1,reuse:true,heartbeat:heartbeat)
+      end
+      assert cache.loaded?
+      assert_equal 16_384,cache.diagnostics[:interrupted_prefill_n]
+      assert_equal 3615,cache.diagnostics[:remaining_prefill_n]
+      assert_equal 8192,cache.diagnostics[:rollback_n]
+      assert_equal 8192,warm(cache,ids)
+      assert_equal 'reuse',cache.diagnostics[:graph]
+    end
+  end
+
+  def test_transport_cancel_restores_prompt_or_zero_without_reloading
+    [0,32].each do |budget|
+      with_cache(ram_mib:budget) do |cache|
+        cache.trace_cache = true
+        assert_raises(Citron::PromptCache::ClientDisconnected) { interrupt(cache,Citron::PromptCache::ClientDisconnected) }
+        assert cache.loaded?
+        assert_equal budget.zero? ? 0 : 2,cache.diagnostics[:rollback_n]
+        assert_equal budget.zero? ? 0 : 2,warm(cache,[1,2,3])
+        assert_equal 'reuse',cache.diagnostics[:graph]
+      end
+    end
+  end
+
+  def test_non_transport_io_failure_still_discards_the_graph
+    with_cache do |cache|
+      cache.trace_cache = true
+      assert_raises(IOError) { interrupt(cache,IOError) }
+      refute cache.loaded?
+      assert_equal 0,warm(cache,[1,2,3])
+      assert_equal 'load',cache.diagnostics[:graph]
+      assert_equal({reason:'inference_error',error:'IOError'},cache.diagnostics[:previous_failure])
+      warm(cache,[1,2,3])
+      refute cache.diagnostics.key?(:previous_failure)
+    end
+  end
+
+  def test_failed_rollback_also_discards_the_graph
+    with_cache do |cache|
+      cache.trace_cache = true
+      warm(cache,[1,2,3])
+      target = cache.instance_variable_get(:@target)
+      def target.rewind(*) = raise('failed restore')
+      error = assert_raises(RuntimeError) { interrupt(cache,Citron::PromptCache::ClientDisconnected) }
+      assert_equal 'failed restore',error.message
+      refute cache.loaded?
+      assert_equal 'rollback_error',cache.diagnostics.dig(:failure,:reason)
+    end
+  end
+
+  def test_warmup_keeps_graph_but_discards_history
+    with_cache do |cache|
+      cache.trace_cache = true
+      Citron::Vocab.stub(:tokens,[1,2,3]) do
+        # Exercise real prefill without a language model.
+        cache.instance_variable_set(:@capacity,4)
+        @sampling.stub(:sample,42) { Citron::Vocab.stub(:eog?,false) { cache.warmup(@sampling,1,1) } }
+      end
+      assert cache.loaded?
+      assert_equal [0,0,0],cache.cache_usage.values_at(:sessions,:checkpoints,:used_bytes)
+      assert_equal 0,warm(cache,[1,2,3])
+      assert_equal 'reuse',cache.diagnostics[:graph]
+    end
+  end
+
   def test_branch_uses_valid_checkpoint_and_discards_abandoned_suffix
     with_cache do |cache|
       ids = (0...17000).to_a
@@ -292,8 +561,10 @@ class PromptCacheTest < Minitest::Test
       assert_equal 0,warm(cache,[1,2,3,4])
       assert_equal 0,warm(cache,[5,6,7,8])
       assert_equal 3,warm(cache,[1,2,3,9])
+      cache.trace_cache = true
       @sampling = Citron::Sampling.new(temperature:0.5,top_k:4)
       assert_equal 3,warm(cache,[1,2,3,4])
+      assert_equal ['rebind',['candidates'],'parked'],cache.diagnostics.values_at(:graph,:changed,:source)
     end
   end
 end

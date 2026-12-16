@@ -50,6 +50,50 @@ class ServerTest < Minitest::Test
     [res.status,res.body]
   end
 
+  def get(path)
+    res = Response.new(200)
+    @server.handle(Request.new(path,'GET'),res)
+    [res.status,JSON.parse(res.body)]
+  end
+
+  def test_warmup_gates_inference_not_liveness
+    @cache.define_singleton_method(:loaded?) { false }
+    @server.instance_variable_set(:@warming,true)
+    assert_equal 200,get('/health').first
+    assert_equal 503,get('/ready').first
+    assert_equal 503,request({messages:[]}).first
+    assert_equal 404,get('/metrics').first
+    @server.instance_variable_set(:@loop_modes,[1,2])
+    @cache.define_singleton_method(:warmup) { |_,_,passes| raise unless passes==1 }
+    @server.send(:warmup)
+    status,info = get('/ready')
+    assert_equal 200,status
+    assert_equal 'ready',info['status']
+    assert_operator info['warmup_ms'],:>=,0
+  end
+
+  def test_metrics_count_streaming_once_and_exclude_preencode_from_latency
+    metrics = Citron::ServerMetrics.new({})
+    @server.instance_variable_set(:@metrics,metrics)
+    @cache.define_singleton_method(:cache_usage) { {capacity:8} }
+    @cache.define_singleton_method(:diagnostics) do
+      {reason:'continuation',graph:'reuse',evictions:0,budget_evictions:0,park_skipped:0,recomputed:0}
+    end
+    @cache.cached_tokens = 1
+    body = {messages:[{role:'user',content:'private input'}],prompt_cache_key:'private key'}
+    assert_equal 200,request(body.merge(n_predict:0)).first
+    assert_nil get('/metrics').last['decode_tps']
+    assert_equal 200,request(body.merge(stream:true,stream_options:{include_usage:true}),pieces:%w[a b]).first
+    status,m = get('/metrics')
+    assert_equal 200,status
+    assert_equal [2,2,1],m.values_at('requests','generated_tokens','prompt_tokens')
+    assert_equal 1,m.dig('ttft_ms','samples')
+    assert_equal 1,m.dig('first_content_ms','samples')
+    assert_equal 2,m.dig('cache','hits')
+    assert_equal 0.66667,m.dig('cache','token_reuse_rate')
+    refute_includes m.inspect,'private'
+  end
+
   def test_request_overrides_server_defaults_for_one_turn
     @server.instance_variable_set(:@reasoning, 'low')
     @server.instance_variable_set(:@sampling_options, {temperature: 0.6, min_p: 0.1})
@@ -170,6 +214,62 @@ class ServerTest < Minitest::Test
     assert_equal '€',reply.dig('choices',0,'message','content')
     assert_equal 'stop',reply.dig('choices',0,'finish_reason')
     assert_equal 3,reply.dig('usage','completion_tokens')
+  end
+
+  def test_chat_prefix_ends_before_first_non_system_turn
+    messages = %w[system developer user assistant user].map { |role| {'role'=>role,'content'=>'sample'} }
+    chat = Citron::Chat.new(messages,[],'auto')
+    ids = [99,1,2,99,3,99,4,5,6,99,7,99,8,99,9,99]
+    assert_equal 9,chat.prefix_length(ids,99)
+    assert_equal 3,Citron::Chat.new(messages.drop(2),[],'auto').prefix_length(ids,99)
+    assert_nil chat.prefix_length(ids,98)
+    assert_nil chat.prefix_length(ids.first(9),99)
+  end
+
+  def test_heartbeat_is_rate_limited_and_never_emits_a_data_event
+    socket = StringIO.new
+    now = 0.0
+    Process.stub(:clock_gettime,->(_) { now }) do
+      heartbeat = @server.send(:stream_heartbeat,socket)
+      [0.0,0.8,1.1,1.6,2.0,2.2].each do |stamp|
+        now = stamp
+        heartbeat.call
+      end
+      assert_equal ": keep-alive\n\n"*2,socket.string
+      socket.close
+      now = 4.0
+      assert_raises(Citron::PromptCache::ClientDisconnected) { heartbeat.call }
+    end
+  end
+
+  def test_stream_disconnect_is_scoped_to_socket_writes
+    socket = Object.new
+    def socket.write(*) = raise(Errno::EPIPE)
+    error = assert_raises(Citron::PromptCache::ClientDisconnected) { @server.send(:write_event,socket,'data') }
+    assert_instance_of Errno::EPIPE,error.cause
+    metrics = Citron::ServerMetrics.new({})
+    @server.instance_variable_set(:@metrics,metrics)
+    res = Response.new(200)
+    @server.send(:stream_response,res,{},true,false,nil,-> { flunk 'generation should not start' })
+    res.body.call(socket)
+    assert_equal 1,metrics.snapshot[:disconnects]
+    assert_equal 0,metrics.snapshot[:rollbacks]
+  end
+
+  def test_prompt_trace_counts_rendered_turns_without_logging_private_fields
+    trace,other = Citron::Vocab.stub(:tokens,[99]) { Array.new(2) { Citron::PromptTrace.new(nil) } }
+    messages = %w[developer user assistant tool user].map { |role| {'role'=>role, 'content'=>'private text'} }
+    ids = [99,1,99,2,3,99,4,99,5,99,6,99,7,8,9,99,10]
+    args = [ids,messages,[{'name'=>'private tool'}],'private key']
+    info = trace.describe(*args)
+    assert_equal({'system'=>3,'user'=>6,'assistant'=>2,'tool'=>2},info[:turn_tokens])
+    assert_equal 4,info[:last_user_tokens]
+    assert_equal ids.size,info[:header_tokens]+info[:turn_tokens].values.sum+info[:assistant_prefix_tokens]
+    refute_includes info.inspect,'private'
+    assert_equal info,trace.describe(*args)
+    %i[system_tag tools_tag key_tag].each { |k| refute_equal info[k],other.describe(*args)[k] }
+    assert_equal 2,trace.describe([1,2],nil,nil,nil)[:input_tokens]
+    refute trace.describe([1,2],messages,[],nil).key?(:turn_tokens)
   end
 
   def test_chat_stream

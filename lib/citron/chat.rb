@@ -56,6 +56,19 @@ module Citron
       sampling.format_prompt(header + "<|im_end|>\n" + turns.join)
     end
 
+    # Use the rendered token stream, not a separate encoding of the header.
+    # The first start marker belongs to the template's tool/effort header.
+    def prefix_length(ids, start_token)
+      return unless start_token && ids.first == start_token
+      remaining = 1 + @messages.take_while { |m| %w[system developer].include?(m['role']) }.size
+      ids.each_with_index do |id,i|
+        next unless id == start_token
+        return i if remaining.zero?
+        remaining -= 1
+      end
+      nil
+    end
+
     def parse_call(text)
       match = /\A\s*<function=([^>\n]+)>\s*(.*?)\s*<\/function>\s*\z/m.match(text)
       return unless match && (properties = @schemas[match[1]])
