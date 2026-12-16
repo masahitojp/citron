@@ -1,0 +1,107 @@
+#!/usr/bin/env ruby
+# Compare tiled and segmented expert dispatches on real 890M server graphs.
+# Timings exclude model load and the extra full-logit readback. No prompt or
+# generated text is written. Run on an idle GPU, with profiling disabled.
+require 'optparse'
+require 'json'
+require 'digest'
+require_relative '../lib/citron/prompt_cache'
+
+$stdout.sync = true
+adapter = nil
+size = 2049
+repeats = 2
+modes = [0,1]
+mixer = false
+options = OptionParser.new do |o|
+  o.banner = "Usage: #{$0} [options] MODEL.gguf DRAFT.gguf INPUT.txt ..."
+  o.on('--tuned','Compare segmented v1 and tuned v2 instead of tiled and segmented') { modes = [1,2] }
+  o.on('--mixer','Compare standard and compact mixer on segmented v2') { mixer = true }
+  o.on('--tokens N',Integer) { |v| size = v }
+  o.on('--repeats N',Integer) { |v| repeats = v }
+  o.on('--loop2 FILE') { |v| adapter = v }
+end
+options.parse!
+abort options.to_s unless ARGV.size >= 3 && size.between?(257,65_500) && repeats.positive?
+abort 'Choose --mixer or --tuned' if mixer && modes.first != 0
+abort 'Expected Radeon 890M' unless Citron::Compute.probe_gpu(nil).include?('Radeon 890M')
+abort 'Disable profiling for live timings' if ENV.keys.any? { |k| k.start_with?('CITRON_PROFILE') }
+path,draft,*files = ARGV
+model = Citron::GGUF.new(path)
+vocab = Citron::Vocab.open(path)
+sampling = Citron::Sampling.new(reasoning:'off', temperature:0, presence_penalty:0, draft:draft)
+looped = Citron::DualCoda.new(adapter) if adapter
+
+module SegmentAudit
+  class << self
+    attr_accessor :first, :forecast, :started, :elapsed
+  end
+  def step(id)
+    return super if SegmentAudit.first
+    SegmentAudit.elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC)-SegmentAudit.started if SegmentAudit.started
+    super.tap { SegmentAudit.first = Digest::SHA256.hexdigest(audit_logits) }
+  end
+end
+module SegmentForecast
+  def lattice(pos,anchor)
+    super.tap { |raw| SegmentAudit.forecast ||= Digest::SHA256.hexdigest(raw) }
+  end
+end
+class SegmentTimer
+  def start_prompt(*)
+    SegmentAudit.elapsed = nil
+    SegmentAudit.started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  end
+  def finish_prompt = nil
+end
+Citron::Qwen4Verifier.prepend(SegmentAudit)
+Citron::DraftGraph.prepend(SegmentForecast)
+def cpu_times = File.open('/proc/stat', &:readline).split.drop(1).take(8).map(&:to_i)
+
+begin
+  inputs = files.map do |file|
+    ids = Citron::Vocab.tokens(vocab,File.binread(file))
+    abort "Need #{size} tokens, got #{ids.size}" if ids.size < size
+    ids.first(size)
+  end
+  reference = {}
+  totals = Hash.new(0.0)
+  repeats.times do |run|
+    modes.rotate(run).each do |mode|
+      ENV['CITRON_PREFILL_SEGMENTS'] = mixer ? '2' : mode.to_s
+      ENV['CITRON_PREFILL_MIXER'] = mode.to_s if mixer
+      cache = Citron::PromptCache.new(model,vocab,65_536,draft:draft,looped:looped,sessions:1)
+      begin
+        cache.warmup(sampling,42,1)
+        cache.generate(inputs.first.first(513),1,sampling:sampling,seed:42,reuse:false) { }
+        inputs.each_index.to_a.rotate(run).each do |index|
+          [1, (2 if adapter)].compact.each do |passes|
+            SegmentAudit.first = SegmentAudit.forecast = nil
+            output = []
+            before = cpu_times
+            cache.generate(inputs[index],12,sampling:sampling,seed:42,reuse:false,loop_passes:passes,timings:SegmentTimer.new) { |id| output << id }
+            delta = cpu_times.zip(before).map { |a,b| a-b }
+            key = [index,passes]
+            result = [SegmentAudit.first,SegmentAudit.forecast,output]
+            abort "No draft forecast for #{key}; try another input" unless SegmentAudit.forecast
+            abort "Missing logits or unexpected cache hit: #{key}" unless SegmentAudit.first && cache.cached_tokens.zero?
+            reference[key] ||= result
+            abort "Parity failure: #{key}" unless result == reference[key]
+            elapsed = SegmentAudit.elapsed
+            totals[[passes,mode]] += elapsed
+            puts JSON.generate(run:run,segments:mixer ? 2 : mode,mixer:ENV['CITRON_PREFILL_MIXER']=='1',input:index,passes:passes,tokens:size,prefill_tokens:size-1,
+                               seconds:elapsed,tps:(size-1)/elapsed,cpu_busy:1.0-(delta[3]+delta[4]).fdiv(delta.sum))
+          end
+        end
+      ensure
+        cache.close
+      end
+    end
+  end
+  totals.each do |(passes,mode),s|
+    puts JSON.generate(passes:passes,segments:mixer ? 2 : mode,mixer:mixer ? mode==1 : ENV['CITRON_PREFILL_MIXER']=='1',
+                       effective_tps:(size-1)*repeats*inputs.size/s)
+  end
+ensure
+  Citron::Vocab.close(vocab)
+end

@@ -61,7 +61,19 @@ bin/citron --model "$model" --draft "$draft_gguf" --context-size 8192 \
 
 On the 890M, automatic prefill uses batch 256 for 4,096 tokens or more, 32 for shorter prompts, and at most 128 with the three-pass adapter. The server selects the batch from the context capacity so it can reuse one graph across requests. Avoid forcing larger batches: batch 512 caused Vulkan device loss on RADV STRIX1. Use `--prefill-batch 32` in CLI mode for a conservative fallback.
 
-Batch 256 uses the eight-token expert shader. On a Radeon 890M with UD-Q4_K_XL and DFlash2, a 4,096-token Ruby-to-Python prompt reached 385 tokens/s prefill and 50 tokens/s decode (256 output tokens, greedy). This is one run; DFlash2 speed depends on how many proposed tokens the target accepts. Omit `--draft` to measure ordinary decoding.
+Batch 256 uses the eight-token expert shader by default. On a Radeon 890M with UD-Q4_K_XL and DFlash2, a 4,096-token Ruby-to-Python prompt reached 385 tokens/s prefill and 50 tokens/s decode (256 output tokens, greedy). This is one run; DFlash2 speed depends on how many proposed tokens the target accepts. Omit `--draft` to measure ordinary decoding.
+
+On the 890M server, `CITRON_PREFILL_SEGMENTS=1` groups up to 64 routed jobs per expert in full 256-row batches. The existing segmented integer-dot kernel keeps the selected weights in registers instead of reloading them per eight jobs. This overrides the expert tuning table for matching Q4_K/Q5_K Gate+Up and Q5_K/Q6_K Down projections only. Dense tuning, tail schedules, decode and the CLI are unchanged. This is **not** a larger prefill batch. Unset the variable for the default path.
+
+`CITRON_PREFILL_SEGMENTS=2` enables the same segmented path plus two 890M-specific optimizations: prefetch four job indices for the eight-route 2048→512→2048 layout, and use a 44-word shared-memory stride for the 4096→2048 Q8 projection only when the Vulkan tuning table already selects a 64-row tile. Other segment shapes fall back to the generic shader. Neither change alters the batch size, matrix accumulation order or weight format. Rebuild the shaders (`rake shaders`) before selecting mode 2.
+
+Experimental, **off by default**: `CITRON_PREFILL_MIXER=1` keeps only the FP32 inverse RMS per stream, reconstructs normalized values from the residual in the HC projection, and uses a private striped Q8 layout between normalization and mixer down. This only applies to matching full 256-row Q8 mixer chains on the 890M server. The benchmark's `--mixer` option compares off/on with segmented v2 fixed. Add `--loop2 FILE` to test both passes. On a Radeon 890M, two alternating runs on each of three 2,050-token inputs improved aggregate prefill from 477 to 489 tokens/s (one pass) and 336 to 342 (two passes). These are fixture results, not cached chat or decode rates.
+
+To compare both schedules on an idle 890M, supply local text files with at least `--tokens` tokens each. The benchmark rebuilds resident graphs in alternating order, disables prefix reuse, and checks first full-vocabulary logits, the first available draft lattice and up to 12 generated token IDs. It reports prefill through the penultimate input token, including checkpoints and draft injection, excluding the final step, audit and model load. Add `--loop2 "$adapter"` to check both loop modes. Use `--tuned` to compare `CITRON_PREFILL_SEGMENTS=1` vs `2` instead of `0` vs `1`.
+
+```sh
+diagnostics/bench-prefill-segments --tokens 2050 --repeats 2 "$model" "$draft_gguf" japanese.txt code.txt tools.txt
+```
 
 When serving with batch 256, Citron can keep one extra checkpoint 128–383 tokens before the end of the prompt. This lets requests that change only the final question reuse most of a long code prefix. It uses the existing `--cache-ram` budget (about 73 MiB per extra checkpoint in the tested DFlash2 configuration). Send the same `prompt_cache_key` across related requests and keep the prefix unchanged. This does not accelerate the first request.
 

@@ -102,7 +102,7 @@ module Citron
             status = if formats
                        loader = wave64 ? :add_wave64_variant : variant_loader(k)
                        Compute.public_send(loader,ctx,code,code.bytesize,2,formats.pack('L2'))
-                     elsif %w[prompt_attention qwen4_delta_wave qwen4_scores_matrix qwen4_small_wmma qwen4_hc_wmma qwen4_dense_wmma qwen4_sparse_matrix qwen4_sparse_gated qwen4_iq4_matrix_prompt qwen4_q8_matrix_prompt].include?(k)
+                     elsif %w[prompt_attention qwen4_delta_wave qwen4_scores_matrix qwen4_small_wmma qwen4_small_44_wmma qwen4_hc_wmma qwen4_hc_compact qwen4_dense_wmma qwen4_sparse_matrix qwen4_sparse_gated qwen4_iq4_matrix_prompt qwen4_q8_matrix_prompt].include?(k)
                        Compute.add_matrix_kernel(ctx, code, code.bytesize, 0)
                      else
                        Compute.add_kernel(ctx, code, code.bytesize)

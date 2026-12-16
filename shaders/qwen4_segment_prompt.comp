@@ -28,7 +28,13 @@ void main() {
     uint first=p.a+id*p.first_stride,second=p.b+id*p.second_stride;
     uint fmt=(first_format&255u)-32,uf=second_format-32;
     uint width=second_format==0 ? 16 : 32;
-    uint step=GROUP_LANES/width,lane=gl_LocalInvocationIndex%width,blocks=p.cols/32;
+    uint step=GROUP_LANES/width,lane=gl_LocalInvocationIndex%width;
+#ifdef SEGMENT_890M
+    // Host checks the eight-route 2048 -> 512 -> 2048 layout.
+    uint blocks=second_format==0 ? 16 : 64;
+#else
+    uint blocks=p.cols/32;
+#endif
     uint row=gl_WorkGroupID.x*(2*step)+gl_LocalInvocationIndex/width;
     // Each pair holds the two output rows computed by this lane cluster.
     QuantBlock a0,b0,u0,v0,a1,b1,u1,v1;
@@ -45,9 +51,19 @@ void main() {
         load_quant_block(second,uf,i2+32,v1);
     }
     for(uint t=0;t<count;t+=4) {
+#ifdef SEGMENT_890M
+        // Issue independent job loads before any dependent activation loads.
+        // The final segment has no padding. Clamp even the unused reads.
+        uint jobs[4];
+        [[unroll]] for(uint j=0;j<4;j++) jobs[j]=w[offset+min(t+j,count-1)];
+#endif
         [[unroll]] for(uint m=0;m<4;m++) {
             if(t+m>=count) break;
+#ifdef SEGMENT_890M
+            uint job=jobs[m],token=second_format==0 ? job : job/8;
+#else
             uint job=w[offset+t+m],token=p.slot_input!=0 ? job : job/p.used;
+#endif
             uint q=p.qx+(token*blocks+lane)*10;
             float scale=uintBitsToFloat(w[q]);
             vec2 gate=vec2(quant_dot(a0,fmt,q,scale),quant_dot(b0,fmt,q,scale));
@@ -61,7 +77,11 @@ void main() {
                 gate=gate/(1.0+exp(-gate))*reduce_pair(up,width);
             } else gate=reduce_pair(gate,width);
             if(lane==0) {
+#ifdef SEGMENT_890M
+                uint at=p.outvec+job*(second_format==0 ? 2048 : 512)+row;
+#else
                 uint at=p.outvec+job*p.rows+row;
+#endif
                 w[at]=floatBitsToUint(gate.x);
                 w[at+step]=floatBitsToUint(gate.y);
             }

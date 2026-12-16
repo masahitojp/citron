@@ -12,6 +12,11 @@ module Citron
       layout = %w[Q2_K Q3_K IQ1_S IQ1_M].include?(type) ? nil : :compact
       [type, [32 + GGUF::TYPES.index(type), layout]]
     end.freeze
+    # Expert flag (256), plus the 16-lane flag (512) for down projections.
+    SEGMENT_256_FORMATS = (%w[Q4_K Q5_K].map { |type|
+      fmt = TILES.fetch(type).first
+      [256 | fmt, fmt].freeze
+    } + %w[Q5_K Q6_K].map { |type| [256 | 512 | TILES.fetch(type).first, 0].freeze }).freeze
     WMMA_EXPERT_FORMATS = %w[Q8_0 Q4_K Q5_K Q6_K IQ4_XS].map { |type| TILES.fetch(type).first }.freeze
     WIDE_WMMA_EXPERT_FORMATS = (WMMA_EXPERT_FORMATS + %w[IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S].map { |type| TILES.fetch(type).first }).freeze
     BACKBONE_MATRIX_FORMATS = %w[Q4_K Q5_K Q6_K IQ4_XS].map { |type| TILES.fetch(type).first }.freeze
@@ -193,6 +198,8 @@ module Citron
         # mixed and Q8. The unfused schedule alone lets these buffers alias.
         down, unit = mix
         extra = [down,unit.state[:qx],@prefill_mix[args[2]]&.last]
+        # Compact HC reads the original residual at op22, not just at op36.
+        extra << @compact_mixer_inputs[args[1]].first if @compact_mixer_inputs&.key?(args[1])
         return args + extra.compact
       end
       if kernel.zero? && args.first == 31 && (grid = @pool_score_grids[args[1]])
@@ -293,6 +300,12 @@ module Citron
       prompt_op(0, groups, update, 0, @batch)
     end
 
+    # Only an intact Q8 down/HC pair can use this private activation layout.
+    # The same graph records tail schedules, which keep the original layout.
+    def compact_mixer_input(normalized)
+      @compact_mixer_inputs[normalized] if @batch == 256 && @compact_mixer_inputs
+    end
+
     def prompt_op(kernel, groups, args, first, count)
       # Independent prompt positions already occupy many waves; the additional
       # cross-workgroup histogram pays off only for single-token decode.
@@ -318,14 +331,18 @@ module Citron
           residual,norm,normalized,qx,eps = @stream_prepares.fetch(args[2])
           x,branch,inject = combined
           params = [x,branch,inject,residual,norm,normalized,qx,eps,@strides.fetch(inject)]
-          @prompt_dispatches << [prompt_kernel('qwen4_combine_norm'),params.pack('L*').ljust(64,"\0"),4,count]
+          shader = compact_mixer_input(normalized) ? 'qwen4_combine_compact' : 'qwen4_combine_norm'
+          @prompt_dispatches << [prompt_kernel(shader),params.pack('L*').ljust(64,"\0"),4,count]
           return
         end
       end
       if kernel.zero? && args.first==22 && first.zero? && count%128==0 && (mix=@prefill_mix[args[2]])
         weight,quantized = mix
         params = [args[1],quantized,args[3],256,weight,0,0,0,0,8192]
-        @prompt_dispatches << [prompt_kernel('qwen4_hc_wmma'),params.pack('L*').ljust(64,"\0"),64,count/128]
+        compact = compact_mixer_input(args[1])
+        params[6,2] = compact if compact
+        shader = compact ? 'qwen4_hc_compact' : 'qwen4_hc_wmma'
+        @prompt_dispatches << [prompt_kernel(shader),params.pack('L*').ljust(64,"\0"),64,count/128]
         return
       end
       if first.zero? && count >= 64
@@ -335,7 +352,8 @@ module Citron
             # does not depend on where the graph groups begin.
             residual,norm,normalized,qx,eps = params
             combined = [residual,0,0,0,norm,normalized,qx,eps,0]
-            @prompt_dispatches << [prompt_kernel('qwen4_combine_norm'),combined.pack('L*').ljust(64,"\0"),4,count]
+            shader = compact_mixer_input(normalized) ? 'qwen4_combine_compact' : 'qwen4_combine_norm'
+            @prompt_dispatches << [prompt_kernel(shader),combined.pack('L*').ljust(64,"\0"),4,count]
           else
             @prompt_dispatches << [prompt_kernel('qwen4_norm_prepare'),params.pack('L*').ljust(64,"\0"),groups,count]
           end
@@ -613,7 +631,8 @@ module Citron
         return super if (first & LANGFIX_HEAD) != 0
         if packed_mixer_width?(@batch) && (low_q = @mixer_down_q8[args[2]])
           params = [args[1], args[4], low_q, args[2]]
-          @prompt_dispatches << [prompt_kernel('qwen4_mixer_down'), params.pack('L*').ljust(64,"\0"), 9, @batch/8]
+          shader = compact_mixer_input(args[0]) ? 'qwen4_down_compact' : 'qwen4_mixer_down'
+          @prompt_dispatches << [prompt_kernel(shader), params.pack('L*').ljust(64,"\0"), 9, @batch/8]
           return
         end
         # The hyperconnection has 256 low-rank channels and four injection gates.
@@ -631,6 +650,10 @@ module Citron
           small = (key && @tuning[key] == 'small') || (@fast_prompt_tiles && @batch == 128)
           tile = small ? 64 : 128
           shader = small ? 'qwen4_small_wmma' : 'qwen4_dense_wmma'
+          # The larger LDS pitch only wins on the tuned 64-row SSM output.
+          if @segment_tuned && @batch == 256 && small && args[3] == 4096 && args[9] == 2048
+            shader = 'qwen4_small_44_wmma'
+          end
           @prompt_dispatches << [prompt_kernel(shader),args.pack('L16'),args[9]/tile,@batch/tile]
           @tuning_labels[@prompt_dispatches.last] = key if @tuning_labels && key
           return
@@ -686,7 +709,11 @@ module Citron
       end
       if @expert_order
         first, second = @variants.key(kernel)
-        segmented = @batch >= 512 && groups.first.even? && (first & 255) >= 32 &&
+        # On the 890M, keep the compact Q4_K/Q5_K gate pair or Q5_K/Q6_K
+        # down weights in registers across up to 64 jobs for one expert.
+        # Do not change tail widths or use the half-precision matrix path.
+        compact_segment = @segment_256 && @batch == 256 && SEGMENT_256_FORMATS.include?([first,second])
+        segmented = (@batch >= 512 || compact_segment) && groups.first.even? && (first & 255) >= 32 &&
                     args[6].zero? && args[7].zero? &&
                     ((args[3] == 2048 && second >= 32 && (first & 1536).zero?) ||
                      (args[3] == 512 && second.zero? && (first & 1536) == 512))
@@ -702,13 +729,17 @@ module Citron
         if segmented
           args = args.dup
           args[15] = @expert_order
-          if @matrix_expert_formats.include?(first & 255) && (second.zero? || @routed_quant.key?(args[2]))
+          if !compact_segment && @matrix_expert_formats.include?(first & 255) && (second.zero? || @routed_quant.key?(args[2]))
             args[6] = @routed_quant.fetch(args[2]) unless second.zero?
             projection = prompt_kernel('qwen4_routed_wmma',[first,second])
             @prompt_dispatches << [projection,args.pack('L16'),args[9]/64,segments]
             return
           end
-          projection = prompt_kernel('qwen4_segment_prompt',[first,second])
+          # The specialized shader hardcodes the number of routes, the
+          # activation row mapping and the input/output strides.
+          tuned = compact_segment && @segment_tuned && args[14] == 8 &&
+                  (second.zero? ? args[9] == 2048 && args[13] == 1 : args[9] == 512 && args[13].zero?)
+          projection = prompt_kernel(tuned ? 'qwen4_segment_890m' : 'qwen4_segment_prompt',[first,second])
           @prompt_dispatches << [projection,args.pack('L16'),groups.first/2,segments]
           return
         end
@@ -858,6 +889,7 @@ module Citron
           @prefill_mix[gates] = [up.first,low_q]
           tensor = weight("#{down_name}.weight")[1]
           if tensor.type == 'Q8_0' && tensor.dims == [8192,260]
+            @compact_mixer_inputs[normalized] = [x,norm] if @compact_mixer_inputs
             @mixer_down_q8[down] = low_q
             @mixer_low[low] = true
           end

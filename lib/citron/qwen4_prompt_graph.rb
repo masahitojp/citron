@@ -98,6 +98,11 @@ module Citron
 
     def initialize(model,layers,capacity,batch:,prompt_tokens:nil,adapter:nil,pass:0,**options)
       @tail_modes = self.class.tail_modes(batch,prompt_tokens)
+      if prompt_tokens == :resident_890m && batch == 256
+        @segment_256 = %w[1 2].include?(ENV['CITRON_PREFILL_SEGMENTS'])
+        @segment_tuned = ENV['CITRON_PREFILL_SEGMENTS'] == '2'
+        @compact_mixer_inputs = {} if ENV['CITRON_PREFILL_MIXER'] == '1'
+      end
       @fast_prompt_tiles = prompt_tokens == :resident_890m && batch == 256 && ENV['CITRON_FAST_PROMPT_TILES'] == '1'
       @shared_scratch = batch >= 1024 && !layers.empty?
       @retain_output = adapter && (layers.last == 11 || (layers.last == 27 && pass < 2))

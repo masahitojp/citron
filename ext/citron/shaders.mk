@@ -232,7 +232,13 @@ all: build/qwen4_projection32_prompt.spv
 build/qwen4_projection32_prompt.spv: shaders/qwen4_projection_prompt.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
 	glslc --target-env=vulkan1.3 -O -DTOKEN_TILE=32 $< -o $@
 
-all: build/qwen4_segment_prompt.spv
+all: build/qwen4_segment_prompt.spv build/qwen4_segment_890m.spv build/qwen4_small_44_wmma.spv
+
+build/qwen4_segment_890m.spv: shaders/qwen4_segment_prompt.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
+	glslc --target-env=vulkan1.3 -O -DSEGMENT_890M $< -o $@
+
+build/qwen4_small_44_wmma.spv: shaders/qwen4_dense_wmma.comp shaders/qwen4_matrix_half.glsl shaders/private_words.glsl | build
+	glslc --target-env=vulkan1.3 -O -DSMALL_TILE -DLDS_STRIDE=44 $< -o $@
 
 build/qwen4_segment_prompt.spv: shaders/qwen4_segment_prompt.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
@@ -328,7 +334,16 @@ all: build/qwen4_backbone_wmma.spv
 build/qwen4_backbone_wmma.spv: shaders/qwen4_dense_wmma.comp shaders/qwen4_matrix_half.glsl shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
 	glslc --target-env=vulkan1.3 -DCOMPACT_BACKBONE -O $< -o $@
 
-all: build/qwen4_hc_wmma.spv
+all: build/qwen4_hc_wmma.spv build/qwen4_combine_compact.spv build/qwen4_down_compact.spv build/qwen4_hc_compact.spv
+
+build/qwen4_combine_compact.spv: shaders/qwen4_combine_norm.comp shaders/wave_sum64.glsl shaders/private_words.glsl | build
+	glslc --target-env=vulkan1.3 -DCOMPACT_MIXER -O $< -o $@
+
+build/qwen4_down_compact.spv: shaders/qwen4_mixer_down.comp shaders/private_words.glsl | build
+	glslc --target-env=vulkan1.3 -DCOMPACT_MIXER -O $< -o $@
+
+build/qwen4_hc_compact.spv: shaders/qwen4_dense_wmma.comp shaders/private_words.glsl | build
+	glslc --target-env=vulkan1.3 -DCOMPACT_MIXER -DFUSE_HC -O $< -o $@
 
 build/qwen4_hc_wmma.spv: shaders/qwen4_dense_wmma.comp shaders/private_words.glsl | build
 	glslc --target-env=vulkan1.3 -DFUSE_HC -O $< -o $@

@@ -31,10 +31,18 @@ void main() {
         }
         [[unroll]] for(uint t=0;t<8;t++) {
             if(inject && t/4!=wave/4) continue;
+#ifdef COMPACT_MIXER
+            uint q=p.input_q+((first+t)*8+k/32)*288+lane;
+#else
             uint q=p.input_q+((first+t)*256+k)*10;
+#endif
             ivec4 dots=ivec4(0);
             [[unroll]] for(uint j=0;j<8;j++) {
+#ifdef COMPACT_MIXER
+                int x=int(w[q+32+lane*3+(j/4)*128+j%4]);
+#else
                 int x=int(w[q+j+1]);
+#endif
                 [[unroll]] for(uint r=0;r<4;r++) {
                     if(inject && r!=0) break;
                     dots[r]+=dotPacked4x8EXT(codes[r][j],x);
