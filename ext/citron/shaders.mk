@@ -119,7 +119,13 @@ all: build/qwen4_mix_q8.spv build/qwen4_norm_decode.spv build/qwen4_norm_scalar.
 build/qwen4_norm_scalar.spv build/qwen4_delta_scalar.spv: build/%.spv: shaders/%.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
 
-all: build/qwen4_mix_reuse.spv
+all: build/qwen4_mix_reuse.spv build/qwen4_mix_q6.spv build/qwen4_gate_iq4.spv
+
+build/qwen4_mix_q6.spv: shaders/qwen4_mix_q6.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
+	glslc --target-env=vulkan1.3 -O $< -o $@
+
+build/qwen4_gate_iq4.spv: shaders/qwen4_ffn_reuse_gate.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
+	glslc --target-env=vulkan1.3 -O -DIQ4_PAIRS $< -o $@
 
 build/qwen4_mix_reuse.spv: shaders/qwen4_mix_q8.comp | build
 	glslc --target-env=vulkan1.3 -DMIX_REUSE -O $< -o $@
@@ -236,6 +242,11 @@ build/qwen4_projection32_prompt.spv: shaders/qwen4_projection_prompt.comp shader
 
 all: build/qwen4_segment_prompt.spv build/qwen4_segment_890m.spv build/qwen4_small_44_wmma.spv
 
+all: build/qwen4_segment_iq4.spv
+
+build/qwen4_segment_iq4.spv: shaders/qwen4_segment_prompt.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
+	glslc --target-env=vulkan1.3 -O -DSEGMENT_890M -DIQ4_PAIRS $< -o $@
+
 build/qwen4_segment_890m.spv: shaders/qwen4_segment_prompt.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
 	glslc --target-env=vulkan1.3 -O -DSEGMENT_890M $< -o $@
 
@@ -333,12 +344,29 @@ all: build/qwen4_sparse_gated.spv
 build/qwen4_sparse_gated.spv: shaders/qwen4_sparse_matrix.comp shaders/qwen4_kv.glsl shaders/private_words.glsl | build
 	glslc --target-env=vulkan1.3 -DFUSE_GATE -O $< -o $@
 
-all: build/qwen4_backbone_wmma.spv
+all: build/qwen4_backbone_wmma.spv build/qwen4_backbone64_wmma.spv build/qwen4_delta_quad.spv
+
+build/qwen4_delta_quad.spv: shaders/qwen4_delta_quad.comp | build
+	glslc --target-env=vulkan1.3 -O $< -o $@
+
+build/qwen4_backbone64_wmma.spv: shaders/qwen4_dense_wmma.comp shaders/qwen4_matrix_half.glsl shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
+	glslc --target-env=vulkan1.3 -DCOMPACT_BACKBONE -DSMALL_TILE -O $< -o $@
 
 build/qwen4_backbone_wmma.spv: shaders/qwen4_dense_wmma.comp shaders/qwen4_matrix_half.glsl shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
 	glslc --target-env=vulkan1.3 -DCOMPACT_BACKBONE -O $< -o $@
 
-all: build/qwen4_hc_wmma.spv build/qwen4_combine_compact.spv build/qwen4_down_compact.spv build/qwen4_hc_compact.spv
+all: build/qwen4_hc_wmma.spv build/qwen4_combine_compact.spv build/qwen4_down_compact.spv build/qwen4_hc_compact.spv build/qwen4_hc_q6.spv
+
+all: build/qwen4_combine_q6.spv build/qwen4_hc_q6_residual.spv
+
+build/qwen4_combine_q6.spv: shaders/qwen4_combine_norm.comp shaders/wave_sum64.glsl shaders/private_words.glsl | build
+	glslc --target-env=vulkan1.3 -DQ6_RESIDUAL -O $< -o $@
+
+build/qwen4_hc_q6_residual.spv: shaders/qwen4_hc_q6.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
+	glslc --target-env=vulkan1.3 -DQ6_RESIDUAL -O $< -o $@
+
+build/qwen4_hc_q6.spv: shaders/qwen4_hc_q6.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/private_words.glsl | build
+	glslc --target-env=vulkan1.3 -O $< -o $@
 
 build/qwen4_combine_compact.spv: shaders/qwen4_combine_norm.comp shaders/wave_sum64.glsl shaders/private_words.glsl | build
 	glslc --target-env=vulkan1.3 -DCOMPACT_MIXER -O $< -o $@

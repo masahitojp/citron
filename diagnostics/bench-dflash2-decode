@@ -35,6 +35,8 @@ parser = OptionParser.new do |o|
   o.on('--grouped-kv', 'Compare the original draft attention with grouped 890M KV reads') { verify_flags << 'CITRON_DFLASH2_ACTIVE_TILES' }
   o.on('--dual-verify', 'Compare four-row Loop 2 adapter verification') { verify_flags << 'CITRON_DUAL_VERIFY' }
   o.on('--fixed-verify', 'Compare exact-width projections at widths 3, 5, 6 and 7') { verify_flags << 'CITRON_VERIFY_FIXED' }
+  o.on('--iq4-gate', 'Compare IQ4_XS verifier gate/up pair expansion') { verify_flags << 'CITRON_VERIFY_IQ4' }
+  o.on('--q6-mixer', 'Compare Q6_K verifier mixer fusion') { verify_flags << 'CITRON_VERIFY_Q6_MIXER' }
   o.on('--mix-reuse', 'Compare Q8 stream mixer weight locality at widths 3–8') { compare_mix = true }
   o.on('--short-reuse', 'Compare MoE gate reuse at verifier widths 2 and 3') { compare_reuse = true }
   o.on('--cost', 'Compare the legacy 890M cost profile against default') { comparisons << '890m' }
@@ -58,7 +60,7 @@ abort '--bounded-head requires --presence-penalty 0' if bounded && presence!=0
 abort 'Requires short-width reuse' if ((verify_flag && !grouped) || compare_mix) && ENV['CITRON_SHORT_REUSE']=='0'
 # Keep the other short-reuse-dependent optimizations identical on both sides.
 if compare_reuse
-  %w[CITRON_MIX_REUSE CITRON_VERIFY_FIXED CITRON_DUAL_VERIFY CITRON_VERIFY_TOP1].each { |key| ENV[key]='0' }
+  %w[CITRON_MIX_REUSE CITRON_VERIFY_FIXED CITRON_DUAL_VERIFY CITRON_VERIFY_TOP1 CITRON_VERIFY_IQ4 CITRON_VERIFY_Q6_MIXER].each { |key| ENV[key]='0' }
 end
 compare_cost = comparisons.first
 feature = %w[branch variable bypass tree dynamic multi].include?(compare_cost)
@@ -73,6 +75,11 @@ path, draft, *prompts = ARGV
 abort 'Expected Radeon 890M' unless Citron::Compute.probe_gpu(nil).include?('Radeon 890M')
 model = Citron::GGUF.new(path)
 Citron::Generation.validate_model(model,capacity)
+if %w[CITRON_VERIFY_IQ4 CITRON_VERIFY_Q6_MIXER].include?(verify_flag)
+  abort 'Disable split FFN' if ENV.key?('CITRON_SPLIT_FFN')
+  abort 'Expected an IQ4_XS gate' if verify_flag=='CITRON_VERIFY_IQ4' && model.tensors['blk.0.ffn_gate_exps.weight']&.type!='IQ4_XS'
+  abort 'Expected a Q6_K mixer' if verify_flag=='CITRON_VERIFY_Q6_MIXER' && model.tensors['blk.0.hc_ffn_up.weight']&.type!='Q6_K'
+end
 table = ENV.fetch('CITRON_DECODE_TUNING',Citron::VulkanTuning::DECODE_PATH)
 if compare_table
   ENV.delete('CITRON_VERIFY_WAVE32')

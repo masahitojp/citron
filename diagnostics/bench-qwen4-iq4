@@ -1,0 +1,98 @@
+#!/usr/bin/env ruby
+# Compare 890M integer gate/up variants on the same IQ4_XS weights and
+# deterministic Q8 inputs. Include partially filled and split expert segments.
+require_relative '../lib/citron/qwen4'
+require 'json'
+
+abort "Usage: #{$0} MODEL.gguf" unless ARGV.size==1
+vk = Citron::Compute
+abort 'Expected Radeon 890M' unless vk.probe_gpu(nil).include?('Radeon 890M')
+model = Citron::GGUF.new(ARGV.first)
+weights = %w[gate up].map { |part| model.tensors["blk.7.ffn_#{part}_exps.weight"] }
+cols,rows,experts = 2048,512,256
+stride = rows*cols/1024*136 # words per expert in compact layout
+unless weights.all? { |t| t && t.type=='IQ4_XS' && t.dims==[cols,rows,experts] &&
+                           Citron::Weights.row_size(t)*rows==4*stride && t.offset+experts*stride*4<=File.size(model.path) }
+  abort 'Expected matching 2048x512x256 IQ4_XS experts in layer 7'
+end
+
+dir = File.expand_path('../build',__dir__)
+format = Citron::Qwen4::TILES.fetch('IQ4_XS').first
+batch,routes,guard = 256,8,256
+jobs = batch*routes
+segments = (jobs+experts*63)/64
+qx = 0
+ids = qx+batch*(cols/32)*10
+order = ids+jobs
+gate = order+segments+jobs
+up = gate+experts*stride
+out = up+experts*stride
+span = jobs*rows+2*guard
+long_order = out+span*3+guard
+words = long_order+segments+jobs+guard
+
+[0,130,240,256].each do |hot|
+  rng = Random.new(77)
+  selected = batch.times.flat_map do |i|
+    i<hot ? [0,1,2]+(3...experts).to_a.sample(5,random:rng) : (0...experts).to_a.sample(routes,random:rng)
+  end
+  descriptors,indices = [],[]
+  selected.each_index.group_by { |i| selected[i] }.each_value do |assigned|
+    assigned.each_slice(64) do |slice|
+      descriptors << ((slice.size<<24) | indices.size)
+      indices.concat(slice)
+    end
+  end
+  abort 'Invalid routing' unless indices.sort==(0...jobs).to_a && descriptors.size<=segments
+  descriptors.fill(0,descriptors.size...segments)
+  inputs = Array.new(batch*cols/32) do
+    a = Array.new(32) { rng.rand(-127..127) }
+    [rng.rand*0.01].pack('e')+a.pack('c*')+[a.sum].pack('l<')
+  end.join
+  vk.open(words*4,"#{dir}/decode_qwen4.spv",profile_decode:true) do |ctx,mem|
+    %w[890m iq4].each do |variant|
+      code = File.binread("#{dir}/qwen4_segment_#{variant}.spv")
+      vk.check(vk.add_variant(ctx,code,code.bytesize,2,[256|format,format].pack('L2')))
+    end
+    mem[qx*4,inputs.bytesize] = inputs
+    mem[ids*4,4*jobs] = selected.pack('L*')
+    mem[order*4,4*(segments+jobs)] = (descriptors+indices).pack('L*')
+    File.open(model.path,'rb') do |io|
+      weights.zip([gate,up]).each { |t,base| Citron::Weights.load(io,t,mem+4*base,false,tile_words: :compact) }
+    end
+    fence = "\xff".b*(guard*4)
+    mem[out*4,(words-out)*4] = "\xff".b*((words-out)*4)
+    vk.check(vk.upload(ctx))
+    2.times do |i|
+      args = [0,qx,out+i*span+guard,cols,gate,up,0,0,0,rows,ids,stride,stride,0,routes,order]
+      vk.record_grid(ctx,i+1,args.pack('L16'),rows/8,segments,1)
+    end
+    # Use the real GPU sorter for v4, including the 255+1 boundary.
+    sort = [38,ids,long_order,jobs,255,segments]
+    vk.record_grid(ctx,0,sort.pack('L*').ljust(64,"\0"),1,1,1)
+    args = [0,qx,out+2*span+guard,cols,gate,up,0,0,0,rows,ids,stride,stride,0,routes,long_order]
+    vk.record_grid(ctx,2,args.pack('L16'),rows/8,segments,1)
+    vk.output(ctx,out*4,(words-out)*4)
+    vk.check(vk.finish(ctx))
+    buf = "\0"*32
+    samples = Array.new(9) do |r|
+      vk.check(vk.run(ctx))
+      abort 'Missing timestamps' unless vk.last_times(ctx,buf,4)==4
+      if r.zero? || r==8
+        abort 'Order guard changed' unless [long_order-guard,words-guard].all? { |s| mem[s*4,guard*4]==fence }
+        counts = mem[long_order*4,segments*4].unpack('L*').reject(&:zero?).map { |d| d>>24 }
+        expected = selected.tally.sort.flat_map { |_,n| n>255 ? [255,n-255] : [n] }
+        abort 'Wrong segment counts' unless counts == expected
+        a,b,c = 3.times.map do |i|
+          base = out+i*span
+          abort 'Guard changed' unless [base,base+span-guard].all? { |s| mem[s*4,4*guard]==fence }
+          mem[(base+guard)*4,rows*jobs*4]
+        end
+        abort 'Different or incomplete outputs' unless a==b && b==c && a.unpack('e*').all?(&:finite?)
+      end
+      buf.unpack('d4')
+    end
+    v2,v3,sort_ms,v4 = samples.last(7).transpose.map { |a| a.sort[3] }
+    puts JSON.generate(hot_tokens:hot,values:rows*jobs,v2_ms:v2,v3_ms:v3,v4_ms:v4,v4_sort_ms:sort_ms)
+  end
+end

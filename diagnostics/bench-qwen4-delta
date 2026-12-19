@@ -1,0 +1,65 @@
+#!/usr/bin/env ruby
+# Compare 890M wave and quad DeltaNet outputs, recurrent state and guard regions.
+require_relative '../lib/citron/qwen4'
+require 'json'
+
+vk = Citron::Compute
+abort 'Expected Radeon 890M' unless vk.probe_gpu(nil).include?('Radeon 890M')
+dir = File.expand_path('../build',__dir__)
+batch,kh,vh,width = 256,16,32,128
+rows = vh*width
+state_words = rows*width
+input_words = batch*(2*kh+vh)*width
+guard = 256
+x = guard
+coefficients = x+input_words+guard
+position = coefficients+batch*vh*4+guard
+base = position+batch+guard
+span = guard*3+state_words+batch*rows
+words = base+span*2
+rng = Random.new(252)
+input = Array.new(input_words) { rng.rand*2-1 }.pack('e*')
+coeff = Array.new(batch*vh) { [rng.rand*0.02,0.08+rng.rand*0.12,0.9+rng.rand*0.1,rng.rand] }.flatten.pack('e*')
+state = Array.new(state_words) { rng.rand-0.5 }.pack('e*')
+fence = "\xff".b*(guard*4)
+
+[1,254,255,256].each do |valid|
+  vk.open(words*4,"#{dir}/prepare.spv",profile_decode:true) do |ctx,mem|
+    %w[wave quad].each do |variant|
+      code = File.binread("#{dir}/qwen4_delta_#{variant}.spv")
+      vk.check(vk.add_matrix_kernel(ctx,code,code.size,0))
+    end
+    mem[x*4,input.bytesize] = input
+    mem[coefficients*4,coeff.bytesize] = coeff
+    mem[position*4,batch*4] = Array.new(batch) { |i| 1234+[i,valid-1].min }.pack('L*')
+    mem[base*4,span*8] = "\xff".b*(span*8)
+    2.times { |i| mem[(base+span*i+guard)*4,state.bytesize] = state }
+    vk.check(vk.upload(ctx))
+    [2,8].each_with_index do |channels,i|
+      at = base+i*span+guard
+      args = [x,coefficients,at,at+state_words+guard,kh,vh,batch,position]
+      vk.record_grid(ctx,i+1,args.pack('L*').ljust(64,"\0"),rows/channels,1,1)
+    end
+    vk.output(ctx,base*4,span*8)
+    vk.check(vk.finish(ctx))
+    buf = "\0"*16
+    # Let each run consume its predecessor's state.
+    samples = Array.new(14) do |run|
+      vk.check(vk.run(ctx))
+      abort 'Missing timestamps' unless vk.last_times(ctx,buf,2)==2
+      if run.zero? || run==13
+        reference = mem[base*4,span*4]
+        abort 'Different outputs or state' unless mem[(base+span)*4,span*4]==reference
+        result = 2*guard+state_words
+        abort 'Guard changed' unless [0,guard+state_words,span-guard].all? { |j| reference[j*4,guard*4]==fence }
+        padding = (batch-valid)*rows*4
+        abort 'Padded output changed' unless reference[(result+valid*rows)*4,padding]=="\xff".b*padding
+        abort 'Invalid state' unless reference[guard*4,state_words*4].unpack('e*').all?(&:finite?)
+        abort 'Invalid output' unless reference[result*4,valid*rows*4].unpack('e*').all?(&:finite?)
+      end
+      buf.unpack('d2')
+    end
+    wave,quad = samples.last(11).transpose.map { |times| times.sort[5] }
+    puts JSON.generate(valid:valid,values:rows*valid,state:state_words,wave_ms:wave,quad_ms:quad)
+  end
+end

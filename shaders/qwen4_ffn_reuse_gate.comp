@@ -38,6 +38,10 @@ void main() {
     uint owner=gl_WorkGroupID.y, slot=gl_WorkGroupID.x/16, chunk=gl_WorkGroupID.x%16;
     uint mask=w[p.logits+257*owner+slot];
     if(mask==0) return;
+#ifdef IQ4_PAIRS
+    // mask and slot are uniform across the workgroup. Slot 8 uses Q8_0.
+    if(slot!=8) init_iq4_pairs();
+#endif
     uint thread=gl_LocalInvocationIndex, lane=thread%32;
     for(uint j=thread/32;j<32;j+=GATE_THREADS/32) {
         if(slot==8) project(shared_format-32,p.shared_gate,p.shared_up,32*chunk+j,j,lane,mask);

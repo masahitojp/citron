@@ -13,10 +13,10 @@ module Citron
       [type, [32 + GGUF::TYPES.index(type), layout]]
     end.freeze
     # Expert flag (256), plus the 16-lane flag (512) for down projections.
-    SEGMENT_256_FORMATS = (%w[Q4_K Q5_K].map { |type|
+    SEGMENT_256_FORMATS = (%w[Q4_K Q5_K IQ4_XS].map { |type|
       fmt = TILES.fetch(type).first
       [256 | fmt, fmt].freeze
-    } + %w[Q5_K Q6_K].map { |type| [256 | 512 | TILES.fetch(type).first, 0].freeze }).freeze
+    } + %w[Q4_K Q5_K Q6_K].map { |type| [256 | 512 | TILES.fetch(type).first, 0].freeze }).freeze
     WMMA_EXPERT_FORMATS = %w[Q8_0 Q4_K Q5_K Q6_K IQ4_XS].map { |type| TILES.fetch(type).first }.freeze
     WIDE_WMMA_EXPERT_FORMATS = (WMMA_EXPERT_FORMATS + %w[IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S].map { |type| TILES.fetch(type).first }).freeze
     BACKBONE_MATRIX_FORMATS = %w[Q4_K Q5_K Q6_K IQ4_XS].map { |type| TILES.fetch(type).first }.freeze
@@ -177,7 +177,7 @@ module Citron
 
     def variant_loader(shader)
       return :add_wave32_variant if %w[qwen4_dual_down qwen4_dual_verify_down].include?(shader)
-      return :add_wave32_variant if %w[qwen4_backbone_wmma qwen4_routed_wmma tile_matvec qwen4_ffn_verify_input qwen4_ffn_reuse_gate qwen4_ffn_verify_down qwen4_ffn_gate qwen4_ffn_down qwen4_ffn_gate_grouped qwen4_ffn_down_grouped qwen4_ffn_gate_rows4 qwen4_ffn_gate_expert_major qwen4_ffn_gate_stream qwen4_expert_fused qwen4_expert_serial qwen4_expert_gate qwen4_expert_down qwen4_expert_down_packed qwen4_control_gate qwen4_control_down].include?(shader)
+      return :add_wave32_variant if %w[qwen4_backbone_wmma qwen4_backbone64_wmma qwen4_routed_wmma tile_matvec qwen4_ffn_verify_input qwen4_ffn_reuse_gate qwen4_ffn_verify_down qwen4_ffn_gate qwen4_ffn_down qwen4_ffn_gate_grouped qwen4_ffn_down_grouped qwen4_ffn_gate_rows4 qwen4_ffn_gate_expert_major qwen4_ffn_gate_stream qwen4_expert_fused qwen4_expert_serial qwen4_expert_gate qwen4_expert_down qwen4_expert_down_packed qwen4_control_gate qwen4_control_down].include?(shader)
       super
     end
 
@@ -193,7 +193,15 @@ module Citron
       if kernel.zero? && args.first==36 && (combined=@combined_norm[args[2]])
         return args + combined + @stream_prepares.fetch(args[2])[1,3]
       end
-      if kernel.zero? && args.first == 22 && (mix = @mix_operands[args[3]])
+      if kernel.zero? && args.first == 22
+        # The prefill and verification schedules share the same allocation.
+        # Keep both low_q (prefill) and down/packed output (verification) live.
+        q6 = @q6_mix&.[](args[2])
+        args = args + [q6.last] if q6
+        # Keep the residual through op 22 even without a verification mixer.
+        args = args + [@q6_residuals[args[1]].first] if @q6_residuals&.key?(args[1])
+        mix = @mix_operands[args[3]]
+        return args unless mix
         # The fused mixer still reads down and normalized while it writes
         # mixed and Q8. The unfused schedule alone lets these buffers alias.
         down, unit = mix
@@ -291,8 +299,10 @@ module Citron
       prompt_op(0, vh, prepared, 0, @batch)
       if @batch >= 32
         params = [args[1],coefficients,args[6],args[7],args[11],vh,@batch,@position]
+        quad = @quad_delta && @batch == 256 && args[10] == 128 && args[11] == 16 && groups == 4096
         shader = @batch >= 128 ? 'qwen4_delta_wave' : 'qwen4_delta_prompt'
-        @prompt_dispatches << [prompt_kernel(shader),params.pack('L*').ljust(64,"\0"),groups/2,1]
+        shader = 'qwen4_delta_quad' if quad
+        @prompt_dispatches << [prompt_kernel(shader),params.pack('L*').ljust(64,"\0"),groups/(quad ? 8 : 2),1]
         return
       end
       update = args.dup
@@ -300,8 +310,13 @@ module Citron
       prompt_op(0, groups, update, 0, @batch)
     end
 
-    # Only an intact Q8 down/HC pair can use this private activation layout.
-    # The same graph records tail schedules, which keep the original layout.
+    # Match the producer to the HC consumer. Tail schedules always need
+    # the full normalized buffer and the standard Q8 layout.
+    def combine_shader(normalized)
+      return 'qwen4_combine_q6' if @batch == 256 && @q6_residuals&.key?(normalized)
+      compact_mixer_input(normalized) ? 'qwen4_combine_compact' : 'qwen4_combine_norm'
+    end
+
     def compact_mixer_input(normalized)
       @compact_mixer_inputs[normalized] if @batch == 256 && @compact_mixer_inputs
     end
@@ -331,10 +346,19 @@ module Citron
           residual,norm,normalized,qx,eps = @stream_prepares.fetch(args[2])
           x,branch,inject = combined
           params = [x,branch,inject,residual,norm,normalized,qx,eps,@strides.fetch(inject)]
-          shader = compact_mixer_input(normalized) ? 'qwen4_combine_compact' : 'qwen4_combine_norm'
+          shader = combine_shader(normalized)
           @prompt_dispatches << [prompt_kernel(shader),params.pack('L*').ljust(64,"\0"),4,count]
           return
         end
+      end
+      if kernel.zero? && args.first==22 && first.zero? && count==256 && (q6=@q6_mix&.[](args[2]))
+        weight,low_q = q6
+        params = [low_q,weight,args[1],args[3],4]
+        residual = @q6_residuals&.[](args[1])
+        params.concat([0,0,*residual]) if residual
+        shader = residual ? 'qwen4_hc_q6_residual' : 'qwen4_hc_q6'
+        @prompt_dispatches << [prompt_kernel(shader),params.pack('L*').ljust(64,"\0"),128,4]
+        return
       end
       if kernel.zero? && args.first==22 && first.zero? && count%128==0 && (mix=@prefill_mix[args[2]])
         weight,quantized = mix
@@ -352,7 +376,7 @@ module Citron
             # does not depend on where the graph groups begin.
             residual,norm,normalized,qx,eps = params
             combined = [residual,0,0,0,norm,normalized,qx,eps,0]
-            shader = compact_mixer_input(normalized) ? 'qwen4_combine_compact' : 'qwen4_combine_norm'
+            shader = combine_shader(normalized)
             @prompt_dispatches << [prompt_kernel(shader),combined.pack('L*').ljust(64,"\0"),4,count]
           else
             @prompt_dispatches << [prompt_kernel('qwen4_norm_prepare'),params.pack('L*').ljust(64,"\0"),groups,count]
@@ -563,7 +587,7 @@ module Citron
 
     def apply_row_units(ops, rows, tails: false)
       return ops if @row_units.empty?
-      starts = @row_units.select { |u| !tails || u.tails }.to_h { |u| [u.first.object_id,u] }
+      starts = @row_units.select { |u| (!tails || u.tails) && (rows>1 || !u.state[:verify_only]) }.to_h { |u| [u.first.object_id,u] }
       resolve = rows == 1 && @resolve ? @resolve : ->(word) { word }
       stride = rows == 1 ? ->(_) { 0 } : ->(addr) { addr.zero? ? 0 : @strides.fetch(addr) }
       result = []
@@ -615,6 +639,7 @@ module Citron
         return
       end
       unless groups.is_a?(Array)
+        return if @batch==256 && @q6_mix&.key?(args[2])
         return if (@batch%128).zero? && @prefill_mix.key?(args[2])
         first, second = @variants.key(kernel)
         if @saving_prefix && !@fixed_verify && [3,5,6,7].include?(@batch)
@@ -661,8 +686,12 @@ module Citron
         end
         if (@batch % 128).zero? && second.zero? && BACKBONE_MATRIX_FORMATS.include?(first) &&
            [2048, 4096].include?(args[3]) && args[9] >= 2048 && (args[9] % 128).zero?
-          tile = prompt_kernel('qwen4_backbone_wmma', [first, second])
-          @prompt_dispatches << [tile, args.pack('L16'), args[9]/128, @batch/128]
+          # Only the wide Q5_K QKV/gate projection was tuned for 64x64.
+          small = @small_backbone && @batch == 256 && first == TILES.fetch('Q5_K').first &&
+                  args[3] == 2048 && args[9] == 12288
+          size = small ? 64 : 128
+          shader = small ? 'qwen4_backbone64_wmma' : 'qwen4_backbone_wmma'
+          @prompt_dispatches << [prompt_kernel(shader,[first,second]), args.pack('L16'), args[9]/size, @batch/size]
           return
         end
         if @batch >= 64 && first == HALF_PLANES && second.zero?
@@ -712,8 +741,8 @@ module Citron
       end
       if @expert_order
         first, second = @variants.key(kernel)
-        # On the 890M, keep the compact Q4_K/Q5_K gate pair or Q5_K/Q6_K
-        # down weights in registers across up to 64 jobs for one expert.
+        # On the 890M, keep compact gate/up or down weights in registers
+        # across jobs for one expert, including IQ4_XS + Q4_K.
         # Do not change tail widths or use the half-precision matrix path.
         compact_segment = @segment_256 && @batch == 256 && SEGMENT_256_FORMATS.include?([first,second])
         segmented = (@batch >= 512 || compact_segment) && groups.first.even? && (first & 255) >= 32 &&
@@ -724,7 +753,13 @@ module Citron
         jobs = @batch*args[14]
         segments = (jobs+256*63)/64
         if args[13].zero? || @previous_order != order
-          sort = segmented ? [38,args[10],@expert_order,jobs,64,segments] :
+          # The high byte holds the count, so a fully selected expert
+          # splits into 255+1. Keep the 64-job descriptor capacity and grid:
+          # longer runs only reduce the number of nonempty descriptors.
+          # Down reuses this order; only the integer kernels can use it.
+          long = @long_segments && compact_segment && second == TILES.fetch('IQ4_XS').first &&
+                 args[9] == 512 && args[13].zero? && args[14] == 8
+          sort = segmented ? [38,args[10],@expert_order,jobs,long ? 255 : 64,segments] :
                              [37,args[10],@expert_order,jobs,@expert_tile,@ordered_jobs]
           @prompt_dispatches << [0,sort.pack('L*').ljust(64,"\0"),1,1]
           @previous_order = order
@@ -742,7 +777,10 @@ module Citron
           # activation row mapping and the input/output strides.
           tuned = compact_segment && @segment_tuned && args[14] == 8 &&
                   (second.zero? ? args[9] == 2048 && args[13] == 1 : args[9] == 512 && args[13].zero?)
-          projection = prompt_kernel(tuned ? 'qwen4_segment_890m' : 'qwen4_segment_prompt',[first,second])
+          shader = tuned ? 'qwen4_segment_890m' : 'qwen4_segment_prompt'
+          # SEGMENT_256_FORMATS already requires matching gate/up formats.
+          shader = 'qwen4_segment_iq4' if tuned && @segment_iq4 && second == TILES.fetch('IQ4_XS').first
+          projection = prompt_kernel(shader,[first,second])
           @prompt_dispatches << [projection,args.pack('L16'),groups.first/2,segments]
           return
         end
@@ -886,6 +924,24 @@ module Citron
       gates = fused_projection(low, up)
       mixed = alloc(@emb)
       record(0, (@emb+63)/64, 22, normalized, gates, mixed, @emb, streams)
+      if (@q6_mix || @verify_q6_mix) && !head && rank==256 && streams==4 && @emb==2048 &&
+         up[1].type=='Q6_K' && up[1].dims==[256,8192]
+        @q6_mix[gates] = [up.first,@quantized.fetch(low)] if @q6_mix
+        if @q6_residuals
+          tensor = weight("#{down_name}.weight")[1]
+          @q6_residuals[normalized] = [x,norm] if tensor.type == 'Q8_0' && tensor.dims == [8192,260]
+        end
+        if @verify_q6_mix
+          unit = row_unit(low_op, @dispatches.last) do |stride,rows|
+            qx = unit.state[:qx] || 0
+            params = [down,up.first,normalized,mixed,stride.(down),stride.(normalized),stride.(mixed),qx,stride.(qx),rows]
+            [[prompt_kernel('qwen4_mix_q6'),64,params,1]]
+          end
+          unit.state[:verify_only] = true
+          @mix_operands[mixed] = [down,unit]
+          @pack_after = [unit,mixed]
+        end
+      end
       if !head && rank==256 && streams==4 && @emb==2048 && up[1].type=='Q8_0'
         if @batch >= 128
           low_q = @quantized.fetch(low)
@@ -1003,7 +1059,8 @@ module Citron
                            [prompt_kernel('qwen4_ffn_input'),257+@emb/64,route]]
         if verify && (rows >= 4 || @short_reuse)
           stages << [prompt_kernel('qwen4_ffn_plan'),1,[logits,ids,routing,rows],1]
-          stages << [prompt_kernel('qwen4_ffn_reuse_gate',[gf,sgf]),16*9,gates]
+          iq4 = @verify_iq4 && gf==TILES.fetch('IQ4_XS').first && sgf==TILES.fetch('Q8_0').first
+          stages << [prompt_kernel(iq4 ? 'qwen4_gate_iq4' : 'qwen4_ffn_reuse_gate',[gf,sgf]),16*9,gates]
           stages << [prompt_kernel(@correction ? 'qwen4_dual_verify_down' : 'qwen4_ffn_verify_down',[df,sdf]),@emb/8,out]
         else
           stages << [prompt_kernel('qwen4_ffn_gate',[gf,sgf]),16*9,gates]

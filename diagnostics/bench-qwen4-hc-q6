@@ -1,0 +1,72 @@
+#!/usr/bin/env ruby
+# Compare the production Q6_K up projection + op 22 with the fused mixer.
+# Use actual compact weights and deterministic, non-repeating Q8 inputs.
+require_relative '../lib/citron/qwen4'
+require 'json'
+
+abort "Usage: #{$0} MODEL.gguf" unless ARGV.size == 1
+vk = Citron::Compute
+abort 'Expected Radeon 890M' unless vk.probe_gpu(nil).include?('Radeon 890M')
+model = Citron::GGUF.new(ARGV.first)
+tensor = model.tensors.values.find do |t|
+  t.name.match?(/\Ablk\.\d+\.hc_(attn|ffn)_up\.weight\z/) && t.dims == [256,8192] && t.type == 'Q6_K'
+end
+abort 'Expected a 256x8192 Q6_K HC up projection' unless tensor && Citron::Weights.row_size(tensor)==210
+abort 'Truncated Q6_K tensor' unless tensor.offset+8192*210 <= File.size(model.path)
+
+dir = File.expand_path('../build',__dir__)
+rng = Random.new(11)
+batch,guard = 256,256
+weight = batch*16 # op 22 params occupy the first 16 words per token
+qx = weight+8192*210/4
+norm = qx+batch*8*10
+gates = norm+batch*8192+guard
+out = gates+batch*8192+guard*2
+span = 2048*batch+2*guard
+words = out+2*span
+vk.open(words*4,"#{dir}/prepare.spv",profile_decode:true) do |ctx,mem|
+  code = File.binread("#{dir}/qwen4_panel1_prompt.spv")
+  format = Citron::Qwen4::TILES.fetch('Q6_K').first | 1024
+  vk.check(vk.add_variant(ctx,code,code.bytesize,2,[format,0].pack('L2')))
+  %w[decode_qwen4_prompt qwen4_hc_q6].each do |name|
+    code = File.binread("#{dir}/#{name}.spv")
+    vk.check(vk.add_kernel(ctx,code,code.bytesize))
+  end
+  File.open(model.path,'rb') { |io| Citron::Weights.load(io,tensor,mem+weight*4,false,tile_words: :compact) }
+  q = Array.new(batch*8) do
+    a = Array.new(32) { rng.rand(-127..127) }
+    [rng.rand*0.01].pack('e')+a.pack('c*')+[a.sum].pack('l<')
+  end.join
+  mem[qx*4,q.bytesize] = q
+  mem[norm*4,8192*batch*4] = Array.new(8192*batch) { rng.rand*4-2 }.pack('e*')
+  params = Array.new(batch) do |i|
+    [22,norm+i*8192,gates+i*8192,out+guard+i*2048,2048,4].pack('L6').ljust(64,"\0")
+  end.join
+  mem[0,params.bytesize] = params
+  start = gates-guard
+  mem[start*4,(words-start)*4] = "\xff".b*((words-start)*4)
+  vk.check(vk.upload(ctx))
+  up = [0,qx,gates,256,weight,0,0,0,0,8192]
+  fused = [qx,weight,norm,out+span+guard,4]
+  vk.record_grid(ctx,1,up.pack('L*').ljust(64,"\0"),256,8,1)
+  vk.record_grid(ctx,2,"\0"*64,32,batch,1)
+  vk.record_grid(ctx,3,fused.pack('L*').ljust(64,"\0"),128,4,1)
+  vk.output(ctx,4*start,4*(words-start))
+  vk.check(vk.finish(ctx))
+  buf = "\0"*24
+  times = Array.new(12) do |r|
+    vk.check(vk.run(ctx))
+    abort 'Missing timestamps' unless vk.last_times(ctx,buf,3)==3
+    if r.zero? || r==11
+      fence = "\xff".b*(4*guard)
+      [start,out-guard,out,out+span-guard,out+span,words-guard].each do |pos|
+        abort 'Guard changed' unless mem[pos*4,guard*4]==fence
+      end
+      a,b = 2.times.map { |i| mem[(out+i*span+guard)*4,2048*batch*4] }
+      abort 'Different or incomplete outputs' unless a==b && a.unpack('e*').all?(&:finite?)
+    end
+    buf.unpack('d3')
+  end
+  up_ms,mix_ms,fused_ms = times.last(9).transpose.map { |a| a.sort[4] }
+  puts JSON.generate(values:2048*batch,up_ms:up_ms,mix_ms:mix_ms,fused_ms:fused_ms)
+end

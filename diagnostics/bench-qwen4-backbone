@@ -1,0 +1,71 @@
+#!/usr/bin/env ruby
+# Compare 128x128 and 64x64 WMMA tiles on the same compact Q5_K projection.
+require_relative '../lib/citron/qwen4'
+require 'json'
+
+abort "Usage: #{$0} MODEL.gguf" unless ARGV.size == 1
+vk = Citron::Compute
+abort 'Expected Radeon 890M' unless vk.probe_gpu(nil).include?('Radeon 890M')
+model = Citron::GGUF.new(ARGV.first)
+cols,rows,batch = 2048,12288,256
+tensor = model.tensors.each_value.find do |t|
+  t.name.end_with?('.attn_qkv_gate.weight') && t.type=='Q5_K' && t.dims==[cols,rows]
+end
+abort 'Expected 2048x12288 Q5_K QKV weights' unless tensor && Citron::Weights.row_size(tensor)==1408
+weight_bytes = rows*Citron::Weights.row_size(tensor)
+abort 'Truncated Q5_K tensor' unless tensor.offset+weight_bytes <= File.size(model.path)
+format = Citron::Qwen4::TILES.fetch(tensor.type).first
+dir = File.expand_path('../build',__dir__)
+guard = 256
+qx = guard
+weight = qx+batch*(cols/32)*10+guard
+inverse = weight+weight_bytes/4+guard
+residual = inverse+batch+guard
+out = residual+batch*rows+guard
+span = batch*rows+2*guard
+words = out+2*span
+fence = "\xff".b*(guard*4)
+
+[false,true].each do |epilogue|
+  rng = Random.new(22)
+  vk.open(words*4,"#{dir}/prepare.spv",profile_decode:true) do |ctx,mem|
+    %w[qwen4_backbone_wmma qwen4_backbone64_wmma].each do |name|
+      code = File.binread("#{dir}/#{name}.spv")
+      vk.check(vk.add_wave32_variant(ctx,code,code.bytesize,2,[format,0].pack('L2')))
+    end
+    File.open(model.path,'rb') { |io| Citron::Weights.load(io,tensor,mem+4*weight,false,tile_words: :compact) }
+    input = Array.new(batch*cols/32) do
+      block = Array.new(32) { rng.rand(-127..127) }
+      [rng.rand*0.01].pack('e')+block.pack('c*')+[block.sum].pack('l<')
+    end.join
+    mem[qx*4,input.bytesize] = input
+    if epilogue
+      mem[inverse*4,batch*4] = Array.new(batch) { rng.rand }.pack('e*')
+      mem[residual*4,rows*batch*4] = Array.new(rows*batch) { rng.rand-0.5 }.pack('e*')
+    end
+    mem[out*4,span*8] = "\xff".b*(span*8)
+    vk.check(vk.upload(ctx))
+    [128,64].each_with_index do |tile,i|
+      args = [0,qx,out+i*span+guard,cols,weight,0,epilogue ? residual : 0,epilogue ? inverse : 0,0,rows]
+      vk.record_grid(ctx,i+1,args.pack('L*').ljust(64,"\0"),rows/tile,batch/tile,1)
+    end
+    vk.output(ctx,out*4,span*8)
+    vk.check(vk.finish(ctx))
+    buf = "\0"*16
+    samples = Array.new(12) do |run|
+      vk.check(vk.run(ctx))
+      abort 'Missing timestamps' unless vk.last_times(ctx,buf,2)==2
+      if run.zero? || run==11
+        a,b = 2.times.map do |i|
+          base = out+i*span
+          abort 'Guard changed' unless [base,base+span-guard].all? { |s| mem[s*4,guard*4]==fence }
+          mem[(base+guard)*4,batch*rows*4]
+        end
+        abort 'Different or incomplete outputs' unless a==b && a.unpack('e*').all?(&:finite?)
+      end
+      buf.unpack('d2')
+    end
+    large,small = samples.last(9).transpose.map { |times| times.sort[4] }
+    puts JSON.generate(epilogue:epilogue,values:batch*rows,tile128_ms:large,tile64_ms:small)
+  end
+end

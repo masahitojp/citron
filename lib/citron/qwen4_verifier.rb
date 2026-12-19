@@ -29,6 +29,10 @@ module Citron
       @fixed_verify = fixed_verify
       @fast_top1 = fast_top1 == '1'
       @mix_reuse = short_reuse && ENV['CITRON_MIX_REUSE'] != '0'
+      if short_reuse && kwargs[:prompt_tokens]==:resident_890m && kwargs[:batch]==256 && !kwargs[:split_ffn]
+        @verify_iq4 = ENV['CITRON_VERIFY_IQ4']=='1'
+        @verify_q6_mix = ENV['CITRON_VERIFY_Q6_MIXER']=='1'
+      end
       @decode_tuning = decode_tuning
       @prefix_states = {}
       @recurrent_commits = []
@@ -111,7 +115,7 @@ module Citron
     # The 890M handles short, multi-row projections faster in 32-lane waves.
     # Keep the full prefill kernels and other GPUs on their existing paths.
     def variant_loader(shader)
-      return :add_wave32_variant if shader == 'qwen4_router_packed' || shader == 'qwen4_gate256' || shader.start_with?('qwen4_verify_pair','qwen4_head_')
+      return :add_wave32_variant if shader == 'qwen4_gate_iq4' || shader == 'qwen4_router_packed' || shader == 'qwen4_gate256' || shader.start_with?('qwen4_verify_pair','qwen4_head_')
       if VERIFY_PROJECTIONS.include?(shader) &&
          ENV['CITRON_VERIFY_WAVE32'] != '0' && Compute.device_name(@ctx).include?('Radeon 890M')
         return :add_wave32_variant
@@ -436,16 +440,16 @@ module Citron
     def state_bytes = @active.sum { |g,_,_| g.zero.sum { |_,words| words*4 } }
     def kv_bytes(tokens) = @active.sum { |g,_,_| g.kv_bytes(tokens) }
 
-    def transfer_kv(tokens, data = nil)
-      reader = data&.each
-      @active.flat_map { |g,ctx,_| g.transfer_kv(ctx,tokens,reader) }
-    end
     # Restore lengths come from the current graph, never from a disk file.
     def prefix_layout(tokens)
       [@active.flat_map { |g,_,_| g.kv_sizes(tokens) },
        @active[0...-1].flat_map { |g,_,_| g.zero.map { |_,words| words*4 } }]
     end
 
+    def transfer_kv(tokens, data = nil)
+      reader = data&.each
+      @active.flat_map { |g,ctx,_| g.transfer_kv(ctx,tokens,reader) }
+    end
 
     def snapshot
       if @deferred_restore

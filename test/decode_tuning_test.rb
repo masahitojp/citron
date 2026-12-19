@@ -147,6 +147,50 @@ class DecodeTuningTest < Minitest::Test
     assert_operator ops[1][2][5],:>=,ops[0][2][1]+8192
   end
 
+  def test_q6_verification_and_prefill_share_scratch_but_not_scalar_dispatches
+    op = [22,100,101,102,2048,4]
+    first = [0,4,[21,103,0,104,256,4]]
+    last = [0,32,op]
+    kernel = Citron::Qwen4::KERNELS.size
+    emit = ->(stride,rows) { [[kernel,64,[103,200,100,102,stride.call(103),8192,2048,106,640,rows],1]] }
+    unit = Citron::Qwen4::RowUnit.new(first,last,emit,{qx:106,verify_only:true},false)
+    @graph.instance_variable_set(:@row_units,[unit])
+    @graph.instance_variable_set(:@mix_operands,{102=>[103,unit]})
+    @graph.instance_variable_set(:@prefill_mix,{})
+    @graph.instance_variable_set(:@q6_mix,{101=>[200,105]})
+    @graph.instance_variable_set(:@strides,{103=>260})
+    assert_equal op+[105,103,106],@graph.send(:temporary_operands,0,op)
+    assert_equal [first,last],@graph.send(:apply_row_units,[first,last],1)
+    assert_equal [first,last],@graph.send(:apply_row_units,[first,last],32,tails:true)
+    (2..8).each do |width|
+      direct, = @graph.send(:apply_row_units,[first,last],width)
+      id,params,gx,gy = direct.last
+      assert_equal [kernel,width,64,1],[id,params.unpack('L16')[9],gx,gy]
+    end
+    assert_equal :add_wave32_variant,@graph.send(:variant_loader,'qwen4_gate_iq4')
+  end
+
+  def test_fork_reuses_physical_iq4_rows_and_redirects_temporal_kernel
+    @graph.instance_variable_set(:@position,42)
+    linear = Citron::Qwen4Fork::WIDTHS.to_h do |width|
+      gate = dispatch('qwen4_gate_iq4',[55,40],144)
+      gate[3] = width
+      mix = dispatch('qwen4_mix_q6',nil,64)
+      params = mix[1].unpack('L16')
+      params[9] = width
+      mix[1] = params.pack('L16')
+      [width,[nil,nil,[mix,gate,dispatch('qwen4_verify_delta',nil)]]]
+    end
+    @graph.instance_variable_set(:@verify,linear)
+    @graph.send(:build_fork)
+    @graph.instance_variable_get(:@fork_dispatches).each do |width,ops|
+      assert_same linear[width].last[0],ops[0]
+      assert_same linear[width].last[1],ops[1]
+      assert_equal 'qwen4_fork_delta',@kernels.key(ops[2][0]).first
+      assert_equal 42,ops[2][1].unpack('L16')[7]
+    end
+  end
+
   def test_gate_uses_same_grid_and_wave32
     op = dispatch('qwen4_ffn_reuse_gate',[44,40],144)
     tune(4,{'gate:4:44:40'=>'wg256'},op)

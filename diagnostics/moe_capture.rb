@@ -43,15 +43,14 @@ module MoECapture
       gate = nil
       ops.each do |op|
         kind = kernels[op[0]]&.first
-        next unless %w[qwen4_ffn_plan qwen4_ffn_reuse_gate qwen4_gate256 qwen4_ffn_verify_down].include?(kind)
+        is_gate = %w[qwen4_ffn_reuse_gate qwen4_gate256 qwen4_gate_iq4].include?(kind)
+        next unless is_gate || %w[qwen4_ffn_plan qwen4_ffn_verify_down].include?(kind)
         args = op[1].unpack('L16')
-        case kind
-        when 'qwen4_ffn_plan'
-          raise 'missing down projection' if gate
-        when 'qwen4_ffn_reuse_gate','qwen4_gate256'
+        raise 'missing down projection' if kind=='qwen4_ffn_plan' && gate
+        if is_gate
           gate = [(args[5]+args[6])*4,shared_size.call(args[7])+shared_size.call(args[8])]
         end
-        args[kind=='qwen4_ffn_reuse_gate' || kind=='qwen4_gate256' ? 2 : 1] = @route_base+64*sizes.size
+        args[is_gate ? 2 : 1] = @route_base+64*sizes.size
         op[1] = args.pack('L16')
         if kind=='qwen4_ffn_verify_down'
           raise 'missing gate projection' unless gate

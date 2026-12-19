@@ -1,0 +1,48 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_clustered : require
+layout(local_size_x=128) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform Params {
+    uint qx, a, normalized, outvec, streams, tables, cols;
+#ifdef Q6_RESIDUAL
+    uint residual, norm;
+#endif
+} p;
+#include "tile_dot.glsl"
+// One 8-lane cluster per channel. Keep the four 256-wide Q6_K rows
+// across 64 tokens, then apply op 22 without spilling 8192 gates/token.
+const uint TOKENS=64;
+void main() {
+    uint linear=gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x;
+    uint first=(linear%gl_NumWorkGroups.y)*TOKENS;
+    uint row=(linear/gl_NumWorkGroups.y)*16+gl_LocalInvocationIndex/8;
+    uint lane=gl_LocalInvocationIndex%8;
+    QuantBlock weights[4];
+    [[unroll]] for(uint h=0;h<4;h++)
+        load_quant_block(p.a,G_Q6,(row+h*2048)*8+lane,weights[h]);
+    for(uint t=first;t<first+TOKENS;t+=4) {
+        [[unroll]] for(uint m=0;m<4;m++) {
+            uint q=p.qx+((t+m)*8+lane)*10;
+            float scale=uintBitsToFloat(w[q]);
+            float gates[4];
+            [[unroll]] for(uint h=0;h<4;h++)
+                gates[h]=subgroupClusteredAdd(quant_dot(weights[h],G_Q6,q,scale),8);
+            if(lane==0) {
+                float v=0;
+                [[unroll]] for(uint h=0;h<4;h++) {
+#ifdef Q6_RESIDUAL
+                    // Match the original FP32 normalization order.
+                    uint c=h*2048+row;
+                    float x=uintBitsToFloat(w[p.residual+(t+m)*8192+c])*uintBitsToFloat(w[p.normalized+(t+m)*4+h])*uintBitsToFloat(w[p.norm+c]);
+#else
+                    float x=uintBitsToFloat(w[p.normalized+(t+m)*8192+h*2048+row]);
+#endif
+                    v+=x*(1.0/(1.0+exp(-gates[h])));
+                }
+                w[p.outvec+(t+m)*2048+row]=floatBitsToUint(v/float(p.streams));
+            }
+        }
+    }
+}

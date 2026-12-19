@@ -5,7 +5,7 @@ abort "Usage: #{$0} TRACE.jsonl [...]" if ARGV.empty?
 
 def category(label)
   case label
-  when 'qwen4_ffn_reuse_gate','qwen4_gate256','qwen4_ffn_gate' then 'GateUp'
+  when 'qwen4_ffn_reuse_gate','qwen4_gate256','qwen4_gate_iq4','qwen4_ffn_gate' then 'GateUp'
   when /^qwen4_(ffn|dual).*_down\z/ then 'Down'
   when 'qwen4_ffn_verify_input','qwen4_router_packed','qwen4_ffn_plan' then 'Route'
   when /^dense:attn_qkv/ then 'QKV'

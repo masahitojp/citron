@@ -102,8 +102,26 @@ void load_iq1(uint base,uint fmt,uint idx,out QuantBlock block) {
 }
 
 // Each lookup returns four signed IQ4_NL levels packed for one integer dot.
+#define IQ4_LEVELS uvec4(0xbfad9881u,0xf6eaddcfu,0x26190d01u,0x71594535u)
+#ifdef IQ4_PAIRS
+// One workgroup-local table of adjacent signed byte pairs (1 KiB).
+shared uint iq4_pairs[256];
+void init_iq4_pairs() {
+    const uvec4 iq4_lut=IQ4_LEVELS;
+    for(uint j=gl_LocalInvocationIndex;j<256;j+=gl_WorkGroupSize.x) {
+        uint a=j&15,b=j>>4;
+        iq4_pairs[j]=((iq4_lut[a/4]>>(8*(a%4)))&255)|(((iq4_lut[b/4]>>(8*(b%4)))&255)<<8);
+    }
+    barrier();
+}
 uint iq4_levels(uint nibbles) {
-    const uvec4 lut=uvec4(0xbfad9881u,0xf6eaddcfu,0x26190d01u,0x71594535u);
+    // Each byte holds the next code in its low nibble. Form two indices.
+    uint v=(nibbles&0x000f000fu)|((nibbles>>4)&0x00f000f0u);
+    return iq4_pairs[v&255u]|(iq4_pairs[v>>16]<<16);
+}
+#else
+uint iq4_levels(uint nibbles) {
+    const uvec4 lut=IQ4_LEVELS;
     uint levels=0;
     [[unroll]] for(uint i=0;i<4;i++) {
         uint k=(nibbles>>(8*i))&15;
@@ -111,6 +129,8 @@ uint iq4_levels(uint nibbles) {
     }
     return levels;
 }
+#endif
+#undef IQ4_LEVELS
 
 void load_quant_block(uint base,uint fmt,uint idx,out QuantBlock block) {
     if(fmt==G_IQ1M || fmt==G_IQ1S) { load_iq1(base,fmt,idx,block); return; }

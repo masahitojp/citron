@@ -21,7 +21,7 @@ traces.select { |trace| trace['replay'] }.each do |trace|
     next if width==1
     payload=row.fetch('moe')
     gpu=row.fetch('gpu_ms')
-    gate=gpu.sum { |k,v| k.start_with?('gate:','qwen4_ffn_reuse_gate','qwen4_gate256') ? v : 0 }
+    gate=gpu.sum { |k,v| k.start_with?('gate:','qwen4_ffn_reuse_gate','qwen4_gate256','qwen4_gate_iq4') ? v : 0 }
     down=gpu.fetch('qwen4_ffn_verify_down')
     abort 'Missing timing data' unless gate.positive? && down.positive?
     rows << {width:width,round:actual.fetch('round_ms'),gate:gate,down:down,

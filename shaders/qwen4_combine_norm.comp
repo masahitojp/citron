@@ -28,7 +28,7 @@ void main() {
         ss+=y*y;
     }
     float inv=inversesqrt(sum64(ss)*(1.0/2048.0)+uintBitsToFloat(p.eps));
-#ifdef COMPACT_MIXER
+#if defined(COMPACT_MIXER) || defined(Q6_RESIDUAL)
     // The HC projection rebuilds the normalized values from the live
     // residual, so keep only one FP32 inverse per token and stream.
     if(lane==0) w[p.normalized+token*4+stream]=floatBitsToUint(inv);
@@ -36,7 +36,7 @@ void main() {
     [[unroll]] for(uint j=0;j<32;j++) {
         uint i=lane+j*64;
         float v=residual[j]*inv*uintBitsToFloat(private_words[p.norm+stream*2048+i]);
-#ifndef COMPACT_MIXER
+#if !defined(COMPACT_MIXER) && !defined(Q6_RESIDUAL)
         w[p.normalized+first+i]=floatBitsToUint(v);
 #endif
         float scale=subgroupClusteredMax(abs(v),32)/127.0;
@@ -47,7 +47,9 @@ void main() {
         uint b=(first+i)/32;
         uint q=p.qx+b/32*288+(b%32),byte=uint(code)&255;
 #else
+#ifndef Q6_RESIDUAL
         int sum=subgroupClusteredAdd(code,32);
+#endif
         uint q=p.qx+(first+i)/32*10,byte=uint(code)&255;
 #endif
         uint pack=byte|(subgroupShuffleXor(byte,1)<<8)|(subgroupShuffleXor(byte,2)<<16)|(subgroupShuffleXor(byte,3)<<24);
@@ -55,7 +57,12 @@ void main() {
         if(lane%32==0) w[q]=floatBitsToUint(scale);
         if(lane%4==0) w[q+32+(b%32)*3+((lane%32/4)/4)*128+lane%32/4%4]=pack;
 #else
+#ifdef Q6_RESIDUAL
+        // The Q8_0 down projection reads scales and codes, never sums.
+        if(lane%32==0) w[q]=floatBitsToUint(scale);
+#else
         if(lane%32==0) {w[q]=floatBitsToUint(scale); w[q+9]=uint(sum);}
+#endif
         if(lane%4==0) w[q+1+lane%32/4]=pack;
 #endif
     }

@@ -10,30 +10,71 @@ require_relative '../lib/citron/prompt_cache'
 $stdout.sync = true
 adapter = nil
 size = 2049
+capacity = 65_536
 repeats = 2
-modes = [0,1]
-mixer = planes = false
+comparisons = []
 options = OptionParser.new do |o|
   o.banner = "Usage: #{$0} [options] MODEL.gguf DRAFT.gguf INPUT.txt ..."
-  o.on('--tuned','Compare segmented v1 and tuned v2 instead of tiled and segmented') { modes = [1,2] }
-  o.on('--mixer','Compare standard and compact mixer on segmented v2') { mixer = true }
-  o.on('--planes','Compare original and striped half planes on segmented v2') { planes = true }
+  o.on('--tuned','Compare segmented v1 and tuned v2 instead of tiled and segmented') { comparisons << :tuned }
+  o.on('--tiled-v2','Compare tiled experts directly against tuned v2') { comparisons << :tiled_v2 }
+  o.on('--iq4','Compare segmented v2 with paired IQ4_XS lookups (v3)') { comparisons << :iq4 }
+  o.on('--long-segments','Compare IQ4_XS segment limits of 64 (v3) and 255 (v4)') { comparisons << :long_segments }
+  o.on('--context-size N',Integer,'Resident context size (4096..65536)') { |v| capacity = v }
+  o.on('--mixer','Compare standard and compact mixer on segmented v2') { comparisons << :mixer }
+  o.on('--q6-mixer','Compare separate and fused Q6_K HC up/mix on segmented v2') { comparisons << :q6_mixer }
+  o.on('--q6-residual','Compare Q6_K fused mixer v1 with residual reconstruction on segmented v3') { comparisons << :q6_residual }
+  o.on('--delta','Compare one and four DeltaNet channels per half-wave on segmented v3') { comparisons << :delta }
+  o.on('--backbone','Compare 128 and 64 Q5_K QKV tiles on segmented v3') { comparisons << :backbone }
+  o.on('--planes','Compare original and striped half planes on segmented v2') { comparisons << :planes }
   o.on('--tokens N',Integer) { |v| size = v }
   o.on('--repeats N',Integer) { |v| repeats = v }
   o.on('--loop2 FILE') { |v| adapter = v }
 end
 options.parse!
-abort options.to_s unless ARGV.size >= 3 && size.between?(257,65_500) && repeats.positive?
-abort 'Choose one comparison' if [mixer,planes,modes.first != 0].count(true) > 1
+abort options.to_s unless ARGV.size >= 3 && capacity.between?(4096,65_536) && size.between?(257,capacity-36) && repeats.positive?
+abort 'Choose one comparison' if comparisons.size > 1
+comparison = comparisons.first
+modes = {tuned:[1,2],tiled_v2:[0,2],iq4:[2,3],long_segments:[3,4],q6_residual:[1,2]}.fetch(comparison,[0,1])
+flags = {q6_mixer:'CITRON_PREFILL_Q6_MIXER',mixer:'CITRON_PREFILL_MIXER',planes:'CITRON_PREFILL_PLANES',
+         backbone:'CITRON_PREFILL_BACKBONE',delta:'CITRON_PREFILL_DELTA'}
 settings = lambda do |mode|
-  {segments:(mixer || planes) ? 2 : mode,
-   mixer:mixer ? mode==1 : ENV['CITRON_PREFILL_MIXER']=='1',
-   planes:planes ? mode==1 : ENV['CITRON_PREFILL_PLANES']=='1'}
+  values = flags.to_h { |name,key| [name,comparison==name ? mode==1 : ENV[key]=='1'] }
+  if comparison == :q6_residual
+    values.merge(segments:3,q6_mixer:true,q6_residual:mode==2)
+  else
+    values.merge!(q6_mixer:true,q6_residual:true) if comparison != :q6_mixer && ENV['CITRON_PREFILL_Q6_MIXER']=='2'
+    segments = flags.key?(comparison) ? 2 : mode
+    values.merge(segments:%i[backbone delta].include?(comparison) ? 3 : segments)
+  end
 end
 abort 'Expected Radeon 890M' unless Citron::Compute.probe_gpu(nil).include?('Radeon 890M')
 abort 'Disable profiling for live timings' if ENV.keys.any? { |k| k.start_with?('CITRON_PROFILE') }
 path,draft,*files = ARGV
 model = Citron::GGUF.new(path)
+case comparison
+when :delta
+  shape = %w[state_size group_count time_step_rank].map { |key| model.metadata["qwen4exp.ssm.#{key}"] }
+  abort 'No matching 128-wide DeltaNet with 16 key and 32 value heads' unless shape == [128,16,32]
+when :backbone
+  matched = model.tensors.each_value.any? do |t|
+    t.name.end_with?('.attn_qkv_gate.weight') && t.type=='Q5_K' && t.dims==[2048,12288]
+  end
+  abort 'No matching 2048x12288 Q5_K QKV projection' unless matched
+when :iq4, :long_segments
+  matched = model.tensors.each_value.any? do |t|
+    next unless t.name.end_with?('.ffn_gate_exps.weight') && t.type=='IQ4_XS' && t.dims==[2048,512,256]
+    up = model.tensors[t.name.sub('gate_exps','up_exps')]
+    up&.type=='IQ4_XS' && up.dims==t.dims
+  end
+  abort 'No matching IQ4_XS gate/up pair' unless matched && model.metadata['qwen4exp.expert_used_count']==8
+when :q6_mixer, :q6_residual
+  matched = model.tensors.each_value.any? do |t|
+    next unless t.name.match?(/\Ablk\.\d+\.hc_(attn|ffn)_up\.weight\z/) && t.type=='Q6_K' && t.dims==[256,8192]
+    down = model.tensors[t.name.sub('_up.weight','_down_inject.weight')]
+    comparison == :q6_mixer || (down&.type=='Q8_0' && down.dims==[8192,260])
+  end
+  abort 'No matching Q6_K hyperconnection up projection' unless matched
+end
 vocab = Citron::Vocab.open(path)
 sampling = Citron::Sampling.new(reasoning:'off', temperature:0, presence_penalty:0, draft:draft)
 looped = Citron::DualCoda.new(adapter) if adapter
@@ -75,9 +116,9 @@ begin
   repeats.times do |run|
     modes.rotate(run).each do |mode|
       ENV['CITRON_PREFILL_SEGMENTS'] = settings.call(mode)[:segments].to_s
-      ENV['CITRON_PREFILL_PLANES'] = mode.to_s if planes
-      ENV['CITRON_PREFILL_MIXER'] = mode.to_s if mixer
-      cache = Citron::PromptCache.new(model,vocab,65_536,draft:draft,looped:looped,sessions:1)
+      ENV[flags.fetch(comparison)] = mode.to_s if flags.key?(comparison)
+      ENV[flags.fetch(:q6_mixer)] = mode.to_s if comparison == :q6_residual
+      cache = Citron::PromptCache.new(model,vocab,capacity,draft:draft,looped:looped,sessions:1)
       begin
         cache.warmup(sampling,42,1)
         cache.generate(inputs.first.first(513),1,sampling:sampling,seed:42,reuse:false) { }
@@ -96,7 +137,7 @@ begin
             abort "Parity failure: #{key}" unless result == reference[key]
             elapsed = SegmentAudit.elapsed
             totals[[passes,mode]] += elapsed
-            puts JSON.generate(run:run,**settings.call(mode),input:index,passes:passes,tokens:size,prefill_tokens:size-1,
+            puts JSON.generate(run:run,**settings.call(mode),input:index,passes:passes,capacity:capacity,tokens:size,prefill_tokens:size-1,
                                seconds:elapsed,tps:(size-1)/elapsed,cpu_busy:1.0-(delta[3]+delta[4]).fdiv(delta.sum))
           end
         end

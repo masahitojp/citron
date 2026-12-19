@@ -99,12 +99,19 @@ module Citron
     def initialize(model,layers,capacity,batch:,prompt_tokens:nil,adapter:nil,pass:0,**options)
       @tail_modes = self.class.tail_modes(batch,prompt_tokens)
       if prompt_tokens == :resident_890m && batch == 256
-        @segment_256 = %w[1 2].include?(ENV['CITRON_PREFILL_SEGMENTS'])
-        @segment_tuned = ENV['CITRON_PREFILL_SEGMENTS'] == '2'
+        segments = ENV['CITRON_PREFILL_SEGMENTS']
+        @segment_256 = %w[1 2 3 4].include?(segments)
+        @segment_tuned = %w[2 3 4].include?(segments)
+        @segment_iq4 = %w[3 4].include?(segments)
+        @long_segments = segments == '4'
         @compact_mixer_inputs = {} if ENV['CITRON_PREFILL_MIXER'] == '1'
+        @q6_mix = {} if %w[1 2].include?(ENV['CITRON_PREFILL_Q6_MIXER'])
+        @q6_residuals = {} if ENV['CITRON_PREFILL_Q6_MIXER'] == '2'
         # Two 32-bit ballot words per lane cover at most 16,384 four-token pools.
         @cutoff_masks = capacity <= 65_536 && ENV['CITRON_PREFILL_CUTOFF'] == '1'
         @striped_half_planes = ENV['CITRON_PREFILL_PLANES'] == '1'
+        @small_backbone = ENV['CITRON_PREFILL_BACKBONE'] == '1'
+        @quad_delta = ENV['CITRON_PREFILL_DELTA'] == '1'
       end
       @fast_prompt_tiles = prompt_tokens == :resident_890m && batch == 256 && ENV['CITRON_FAST_PROMPT_TILES'] == '1'
       @shared_scratch = batch >= 1024 && !layers.empty?

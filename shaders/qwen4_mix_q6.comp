@@ -1,0 +1,55 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+layout(local_size_x=256) in;
+layout(binding=0,std430) buffer Arena {uint w[];};
+layout(push_constant) uniform Params {uint down,weight,normalized,output_row,down_stride,normalized_stride,output_stride,qx,qx_stride,width,tables,cols;} p;
+#include "tile_dot.glsl"
+// One group owns 32 output channels across all 2..8 verifier rows.
+// Stage the SiLU + Q8 down activations, then read each Q6_K row once.
+shared uint codes[8*64];
+shared float scales[8*8];
+shared float values[8*32];
+void main() {
+    uint tid=gl_LocalInvocationIndex,chunk=gl_WorkGroupID.x;
+    for(uint t=0;t<p.width;t++) {
+        float low=uintBitsToFloat(w[p.down+t*p.down_stride+tid])*0.25;
+        low*=1.0/(1.0+exp(-low));
+        float scale=subgroupClusteredMax(abs(low),32)/127.0;
+        uint q=scale==0 ? 0 : uint(int(roundEven(low/scale)))&255;
+        uint pack=q|(subgroupShuffleXor(q,1)<<8)|(subgroupShuffleXor(q,2)<<16)|(subgroupShuffleXor(q,3)<<24);
+        if(tid%4==0) codes[t*64+tid/4]=pack;
+        if(tid%32==0) scales[t*8+tid/32]=scale;
+    }
+    barrier();
+    uint channel=chunk*32+tid/8,block=tid%8;
+    QuantBlock a[4];
+    [[unroll]] for(uint h=0;h<4;h++) load_quant_block(p.weight,G_Q6,(h*2048+channel)*8+block,a[h]);
+    for(uint t=0;t<p.width;t++) {
+        float v=0;
+        [[unroll]] for(uint h=0;h<4;h++) {
+            ivec2 sum=ivec2(0);
+            [[unroll]] for(uint j=0;j<8;j++) sum[j/4]+=dotPacked4x8EXT(int(a[h].codes[j]),int(codes[64*t+8*block+j]));
+            float gate=subgroupClusteredAdd(scales[t*8+block]*dot(a[h].factors,vec2(sum)),8);
+            v+=uintBitsToFloat(w[p.normalized+t*p.normalized_stride+h*2048+channel])*(1.0/(1.0+exp(-gate)));
+        }
+        if(block==0) values[t*32+tid/8]=v*0.25;
+    }
+    barrier();
+    // Remap the eight-lane dot clusters to one 32-lane Q8 block per token.
+    uint t=tid/32,lane=tid%32;
+    if(t<p.width) {
+        float v=values[tid];
+        w[p.output_row+t*p.output_stride+chunk*32+lane]=floatBitsToUint(v);
+        if(p.qx==0) return;
+        float scale=subgroupClusteredMax(abs(v),32)/127.0;
+        int code=scale==0 ? 0 : int(roundEven(v/scale));
+        int total=subgroupClusteredAdd(code,32);
+        uint dst=p.qx+t*p.qx_stride+chunk*10,b=uint(code)&255;
+        uint pack=b|(subgroupShuffleXor(b,1)<<8)|(subgroupShuffleXor(b,2)<<16)|(subgroupShuffleXor(b,3)<<24);
+        if(lane==0) {w[dst]=floatBitsToUint(scale);w[dst+9]=uint(total);}
+        if(lane%4==0) w[dst+1+lane/4]=pack;
+    }
+}

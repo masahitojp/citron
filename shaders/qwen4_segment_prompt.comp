@@ -23,6 +23,10 @@ void main() {
     uint descriptor=w[p.order+gl_WorkGroupID.y];
     uint count=descriptor>>24;
     if(count==0) return;
+#ifdef IQ4_PAIRS
+    // count is uniform within the workgroup, including empty segments.
+    init_iq4_pairs();
+#endif
     uint offset=p.order+gl_NumWorkGroups.y+(descriptor&0xffffffu);
     uint id=w[p.ids+w[offset]];
     uint first=p.a+id*p.first_stride,second=p.b+id*p.second_stride;
