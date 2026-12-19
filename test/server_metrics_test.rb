@@ -21,15 +21,16 @@ class ServerMetricsTest < Minitest::Test
     trace = {evictions:1,budget_evictions:1,park_skipped:0,recomputed:10,reason:'checkpoint',graph:'rebind',
              draft:{rounds:4,emitted:10,accepted:6,proposed:12}}
     stats = {prompt_n:100,cache_n:50,predicted_n:10,prompt_ms:500,predicted_ms:300,ttft_ms:510}
-    m.record(stats,trace.merge(prefix_hit:true,adaptive_saved:3),{sessions:1})
+    m.record(stats,trace.merge(prefix_hit:true,adaptive_saved:3,disk_hit:true),{sessions:1})
     before = m.snapshot
     m.record(stats.merge(cache_n:0,predicted_n:2,predicted_ms:10,prompt_ms:100),
-             trace.merge(reason:'empty',draft:nil,graph:'reuse'),{sessions:2})
+             trace.merge(reason:'empty',draft:nil,graph:'reuse',disk_saved:true),{sessions:2})
     s = m.snapshot
     assert_equal 333.33333,s[:prefill_tps]
     assert_equal 32.25806,s[:decode_tps]
     assert_equal 1,s[:rebinds]
     assert_equal 1,s[:cache][:prefix_hits]
+    assert_equal [1,1,0],s[:cache].values_at(:disk_hits,:disk_saves,:disk_save_errors)
     assert_equal 3,s[:cache][:adaptive_saved]
     assert_equal 0,s[:cache][:adaptive_hits]
     assert_equal [0.5,0.2,2,2,20],s[:cache].values_at(:hit_rate,:token_reuse_rate,:sessions,:evictions,:recomputed)

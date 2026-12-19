@@ -22,6 +22,9 @@ module Citron
         @totals[:reloads] += 1 if trace[:previous_failure]
         @totals[:hits] += 1 if stats[:cache_n].positive?
         @totals[:prefix_hits] += 1 if trace[:prefix_hit]
+        @totals[:disk_hits] += 1 if trace[:disk_hit]
+        @totals[:disk_saves] += 1 if trace[:disk_saved]
+        @totals[:disk_save_errors] += 1 if trace[:disk_saved] == false
         @totals[:adaptive_hits] += 1 if trace[:adaptive_hit]
         @totals[:adaptive_saved] += trace.fetch(:adaptive_saved,0)
         @totals[:rebinds] += 1 if trace[:graph]=='rebind'
@@ -67,6 +70,7 @@ module Citron
          cache: @usage.merge(hits:t[:hits], prefix_hits:t[:prefix_hits], hit_rate:ratio(t[:hits],t[:requests]), cached_tokens:t[:cache_n],
            token_reuse_rate:ratio(t[:cache_n],t[:cache_n]+t[:prompt_n]), reasons:@reasons.dup,
            adaptive_hits:t[:adaptive_hits], adaptive_saved:t[:adaptive_saved],
+           disk_hits:t[:disk_hits], disk_saves:t[:disk_saves], disk_save_errors:t[:disk_save_errors],
            evictions:t[:evictions], budget_evictions:t[:budget_evictions], park_skipped:t[:park_skipped], recomputed:t[:recomputed]),
          draft: {rounds:@draft[:rounds], proposed:@draft[:proposed], accepted:@draft[:accepted],
                  acceptance_rate:ratio(@draft[:accepted],@draft[:proposed]),

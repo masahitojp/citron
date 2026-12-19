@@ -1,5 +1,7 @@
 require 'minitest/autorun'
 require_relative '../lib/citron/prompt_cache'
+require_relative '../lib/citron/prefix_store'
+require 'tmpdir'
 
 class PromptCacheTest < Minitest::Test
   # Model the distinction between position-indexed attention rows and recurrent
@@ -35,13 +37,25 @@ class PromptCacheTest < Minitest::Test
     end
   end
 
+  class DiskTarget < Target
+    def prefix_layout(n) = [[n*8],[16]]
+    def snapshot = [[[position,0].pack('Q2')],[position]]
+    def rewind(n,state)
+      raise 'bad history' if state && state.last != [n]
+      super(n,state&.first&.first&.unpack1('Q'))
+    end
+    def transfer_kv(n,data=nil)
+      data ? super(n,data.first.unpack('Q*')) : [super(n).pack('Q*')]
+    end
+  end
+
   def setup
     @sampling = Citron::Sampling.new
   end
 
-  def with_cache(sessions: 4, ram_mib: 8192, adaptive:false)
-    cache = Citron::PromptCache.new(nil,nil,32768,sessions:sessions,ram_mib:ram_mib,adaptive_checkpoints:adaptive)
-    open = ->(*, **, &ready) { ready.call(Target.new) }
+  def with_cache(sessions: 4, ram_mib: 8192, adaptive:false, store:nil)
+    cache = Citron::PromptCache.new(nil,nil,32768,sessions:sessions,ram_mib:ram_mib,adaptive_checkpoints:adaptive,prefix_store:store)
+    open = ->(*, **, &ready) { ready.call(store ? DiskTarget.new : Target.new) }
     Citron::Compute.stub(:probe_gpu, 'AMD Radeon 890M') do
       Citron::Qwen4Verifier.stub(:open, open) { yield cache }
     end
@@ -237,6 +251,42 @@ class PromptCacheTest < Minitest::Test
   def prefix_warm(cache, ids, key=nil, reuse:true, prefix:1300)
     cache.generate(ids,0,sampling:@sampling,seed:1,reuse:reuse,key:key,prefix:prefix)
     cache.cached_tokens
+  end
+
+  def test_disk_header_only_on_cold_reusable_chat_and_never_over_a_better_ram_hit
+    Dir.mktmpdir do |dir|
+      store = Citron::PrefixStore.new(dir,'test')
+      header = (1..2200).to_a
+      ids = header + [44]*400
+      with_cache(store:store) do |cache|
+        cache.trace_cache = true
+        assert_equal 0,prefix_warm(cache,ids,'a',prefix:header.size)
+        assert cache.diagnostics[:disk_saved]
+      end
+      file = File.join(dir,'prefix-1.bin')
+      original = File.binread(file)
+      with_cache(store:store) do |cache|
+        cache.trace_cache = true
+        changed = header + [88]*500
+        assert_equal 2048,prefix_warm(cache,changed,'a',prefix:header.size)
+        assert_equal 'disk',cache.diagnostics[:source]
+        assert_equal 2048,cache.diagnostics[:common_prefix]
+        assert_equal 0,cache.diagnostics[:recomputed]
+        assert_equal changed.size-1,prefix_warm(cache,changed,'a',prefix:header.size)
+        assert_equal 'active',cache.diagnostics[:source]
+      end
+      with_cache(store:store) { |c| assert_equal 0,prefix_warm(c,ids,'a',reuse:false,prefix:header.size) }
+      with_cache(store:store) { |c| assert_equal 0,warm(c,ids,'a') }
+      with_cache(store:store,ram_mib:0) { |c| assert_equal 0,prefix_warm(c,ids,'a',prefix:header.size) }
+      assert_equal original,File.binread(file)
+      File.truncate(file,20)
+      with_cache(store:store) do |cache|
+        cache.trace_cache = true
+        assert_equal 0,prefix_warm(cache,ids,'a',prefix:header.size)
+        assert cache.diagnostics[:disk_saved]
+      end
+      with_cache(store:store) { |c| assert_equal 0,prefix_warm(c,ids,'b',prefix:header.size) }
+    end
   end
 
   def test_adaptive_prefill_does_not_enable_speculative_window_for_sampling

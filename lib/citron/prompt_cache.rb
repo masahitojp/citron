@@ -38,7 +38,8 @@ module Citron
       @diagnostics = nil
     end
 
-    def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192, adaptive_checkpoints: false)
+    def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 8192, adaptive_checkpoints: false, prefix_store: nil)
+      @prefix_store = prefix_store
       @adaptive_checkpoints = adaptive_checkpoints
       @switchable = looped.is_a?(DualCoda)
       @looped = @switchable ? looped : Weights.loop_adapter(looped) if looped
@@ -86,6 +87,16 @@ module Citron
       prefix = prefix / 256 * 256 if prefix
       prefix = nil unless reuse && @prefill_batch == 256 && prefix&.between?(256,boundary)
       position = select_session(key,ids,boundary,reuse,prefix)
+      # Never persist an arbitrary restored conversation state. Only a cold,
+      # aligned prefill from zero to the rendered header may populate a slot.
+      if @prefix_store && position.zero? && prefix && @target.kv_bytes(prefix)+state_bytes <= @budget
+        layout = [*@target.prefix_layout(prefix),@drafter&.prefix_layout || []]
+        entry = @prefix_store.entry(ids,prefix,key,loop_passes,@configuration,layout)
+        if entry && restore_prefix(entry,ids,prefix)
+          position = prefix
+          entry = nil
+        end
+      end
       if @diagnostics && prefix
         @diagnostics[:prefix_n] = prefix
         @diagnostics[:prefix_hit] = position == prefix
@@ -140,6 +151,11 @@ module Citron
           end
         end
         checkpoint(stop, suffix, edit, prefix, extra_points)
+        if entry && stop == prefix && (point = @checkpoints[stop])
+          started_save = clock if @diagnostics
+          written = entry.save(@target.transfer_kv(stop),point[0],point[1])
+          @diagnostics.merge!(disk_saved:written,disk_save_ms:(clock-started_save).round(3)) if @diagnostics
+        end
       end
       prefilling = false
       if limit.zero?
@@ -255,6 +271,24 @@ module Citron
       end
       @configuration = key
       @last_failure = nil
+    end
+
+    def restore_prefix(entry,ids,prefix)
+      saved = entry.load
+      return false unless saved
+      # Only disk I/O or validation errors may fall back to cold prefill.
+      # A failed GPU transfer must invalidate the entire graph as usual.
+      kv,state,draft = saved
+      @target.transfer_kv(prefix,kv)
+      @target.tokens.replace(ids.first(prefix))
+      @target.rewind(prefix,state)
+      @drafter&.rewind(draft)
+      @checkpoints = {prefix=>[state,draft,false,nil]}
+      if @diagnostics
+        @diagnostics[:common_prefix] = [prefix,@diagnostics[:common_prefix]].max
+        @diagnostics.merge!(source:'disk',reason:'disk_prefix',disk_hit:true)
+      end
+      true
     end
 
     def reusable(tokens, checkpoints, ids, boundary)

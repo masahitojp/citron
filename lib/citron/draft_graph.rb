@@ -162,6 +162,7 @@ module Citron
     end
 
     def state_bytes = @state_ranges.sum { |_,words| words*4 }
+    def prefix_layout = @state_ranges.map { |_,words| words*4 }
 
     def snapshot
       flush_injection

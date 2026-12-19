@@ -440,6 +440,12 @@ module Citron
       reader = data&.each
       @active.flat_map { |g,ctx,_| g.transfer_kv(ctx,tokens,reader) }
     end
+    # Restore lengths come from the current graph, never from a disk file.
+    def prefix_layout(tokens)
+      [@active.flat_map { |g,_,_| g.kv_sizes(tokens) },
+       @active[0...-1].flat_map { |g,_,_| g.zero.map { |_,words| words*4 } }]
+    end
+
 
     def snapshot
       if @deferred_restore

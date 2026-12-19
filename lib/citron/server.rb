@@ -111,7 +111,7 @@ module Citron
     end
 
     def initialize(path, context_size:, draft: nil, looped: nil, loop2: nil, loop_auto: false, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: 8192,
-                   warmup: false, metrics: false, cache_log: false, prefix_cache: false, adaptive_checkpoints: false,
+                   warmup: false, metrics: false, cache_log: false, prefix_cache: false, adaptive_checkpoints: false, prefix_store: nil,
                    reasoning: Sampling::DEFAULT_EFFORT, seed: draft ? 42 : 1, max_output_tokens: nil, **sampling_options)
       raise ArgumentError, '--loop-auto requires --loop2' if loop_auto && !loop2
       @loop_auto = loop_auto
@@ -131,6 +131,14 @@ module Citron
       Generation.validate_model(@model, @capacity)
       @name = @model.metadata.fetch('general.name', File.basename(path, '.gguf'))
       @draft, @gpu_index = draft, gpu_index
+      if prefix_store
+        require_relative 'prefix_store'
+        raise ArgumentError, '--prefix-store requires --prefix-cache' unless prefix_cache
+        raise ArgumentError, '--prefix-store requires Radeon 890M, context 4096..65536 and ordinary or Loop 2 mode' unless
+          @capacity.between?(4096,65_536) && !langfix && (!looped || loop2) && Compute.probe_gpu(gpu_index).include?('Radeon 890M')
+        identity = PrefixStore.identity(@model,draft,loop2,gpu_index,@capacity)
+        store = PrefixStore.new(prefix_store,identity)
+      end
       @vocab = Vocab.open(path)
       if prefix_cache
         starts = Vocab.tokens(@vocab,'<|im_start|>')
@@ -139,7 +147,7 @@ module Citron
       @end_thinking = Vocab.tokens(@vocab, '</think>').fetch(0)
       @tool_start, @tool_end = %w[<tool_call> </tool_call>].map { |s| Vocab.tokens(@vocab,s).fetch(0) }
       @cache = PromptCache.new(@model,@vocab,@capacity,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,sessions:cache_sessions,ram_mib:cache_ram,
-                               adaptive_checkpoints:adaptive_checkpoints)
+                               adaptive_checkpoints:adaptive_checkpoints,prefix_store:store)
       @slot = Mutex.new
       @warming = warmup
       @cache_log = cache_log

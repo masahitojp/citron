@@ -63,6 +63,10 @@ module Citron
       @kv_layout.sum { |_,stride,ratio| (tokens/ratio)*stride*4 }
     end
 
+    def kv_sizes(tokens)
+      @kv_layout.map { |_,stride,ratio| (tokens/ratio)*stride*4 }
+    end
+
     def transfer_kv(ctx, tokens, data = nil)
       @kv_layout.map do |offset,stride,ratio|
         n = (tokens/ratio)*stride*4
