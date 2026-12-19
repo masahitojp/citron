@@ -1,0 +1,210 @@
+#!/usr/bin/env ruby
+# Time cold prefill on one resident graph. The ablations deliberately keep
+# feature taps and prompt split points identical, and never generate text.
+require_relative '../lib/citron/prompt_cache'
+require 'digest'
+require 'json'
+require 'optparse'
+
+module PrefillTrace
+  class << self
+    attr_accessor :current
+    def clock = Process.clock_gettime(Process::CLOCK_MONOTONIC)*1000
+  end
+
+  class Timer
+    attr_reader :mode, :ms, :points, :calls, :input_faults
+
+    def initialize(mode)
+      @mode = mode
+      @ms = Hash.new(0.0)
+      @calls = Hash.new(0)
+      @points = []
+      @input_faults = {minor:0,major:0} if ENV['CITRON_PROFILE_SEQUENCE'] && File.readable?('/proc/self/stat')
+    end
+
+    def start_prompt(*)
+      PrefillTrace.current = self
+      @start = PrefillTrace.clock
+    end
+
+    def finish_prompt
+      @ms[:wall] = PrefillTrace.clock-@start
+      PrefillTrace.current = nil
+    end
+
+    def measure(label)
+      start = PrefillTrace.clock
+      result = yield
+      @ms[label] += PrefillTrace.clock-start
+      @calls[label] += 1
+      result
+    end
+
+    def faults
+      # Field 3 follows the parenthesized process name (which may contain spaces).
+      fields = File.read('/proc/self/stat').rpartition(')').last.split
+      [fields.fetch(7).to_i,fields.fetch(9).to_i]
+    end
+
+    def inputs(&block)
+      return measure(:inputs,&block) unless @input_faults
+      before = faults
+      result = measure(:inputs,&block)
+      after = faults
+      @input_faults[:minor] += after[0]-before[0]
+      @input_faults[:major] += after[1]-before[1]
+      result
+    end
+
+    def queue(chain,stage,&block)
+      status = measure(stage,&block)
+      if ENV['CITRON_PROFILE_SEQUENCE'] && status.zero?
+        measure(:query) do
+          submit,wait,*ticks = Citron::Compute.last_sequence(chain.first)
+          raise 'Missing GPU timestamps' unless ticks.size>=2 && ticks.each_cons(2).all? { |a,b| a<=b }
+          @ms["#{stage}_gpu"] += ticks.last-ticks.first
+          @ms["#{stage}_submit"] += submit
+          @ms["#{stage}_wait"] += wait
+        end
+      end
+      status
+    end
+  end
+
+  module Queue
+    def run_target(chain,*)
+      timer = PrefillTrace.current
+      return super unless timer
+      timer.queue(chain,:target) { super }
+    end
+
+    def run_chain(chain,count,mode)
+      timer = PrefillTrace.current
+      return super unless timer
+      stage = case mode
+              when Citron::Compute::SAVE_STATE then :save
+              when 2,3 then :inject
+              else :other
+              end
+      timer.queue(chain,stage) { super }
+    end
+
+    def read_state(*)
+      timer = PrefillTrace.current
+      return super unless timer
+      timer.measure(:read_state) { super }
+    end
+  end
+
+  module Cache
+    private
+    def checkpoint(position,*)
+      timer = PrefillTrace.current
+      return super unless timer
+      return unless timer.mode == :full
+      timer.measure(:checkpoint) { super }
+      timer.points << position if @checkpoints.key?(position)
+    end
+  end
+
+  module Draft
+    def inject(pos,n,...)
+      timer = PrefillTrace.current
+      return super unless timer
+      return if timer.mode == :target
+      timer.calls[:injected_rows] += n
+      timer.measure(:injection) { super }
+    end
+  end
+
+  module Inputs
+    def write_inputs(...)
+      timer = PrefillTrace.current
+      return super unless timer
+      timer.inputs { super }
+    end
+  end
+end
+
+sizes = [2048]
+capacity = 65536
+adapter = nil
+passes = 1
+adaptive = false
+reverse = false
+modes = [:target,:inject,:full]
+options = OptionParser.new do |o|
+  o.banner = "Usage: #{$0} [options] MODEL DRAFT TEXT..."
+  o.on('--tokens LIST',Array,'Measured prefill widths, excluding the last scalar step') { |v| sizes = v.map { |s| Integer(s) } }
+  o.on('--context-size N',Integer) { |v| capacity = v }
+  o.on('--loop2 FILE') { |v| adapter = v }
+  o.on('--passes N',Integer) { |v| passes = v }
+  o.on('--adaptive','Include adaptive checkpoint boundaries') { adaptive = true }
+  o.on('--reverse','Repeat in reverse order on the same graph') { reverse = true }
+  o.on('--full-only','Skip the two ablations') { modes = [:full] }
+  o.on('--gpu','Record queue markers; GPU, submit and wait times overlap') { ENV['CITRON_PROFILE_SEQUENCE'] = '1' }
+end
+options.parse!
+abort options.to_s unless ARGV.size>=3 && capacity.between?(4096,65536) && !sizes.empty? &&
+  sizes.all? { |n| n.between?(256,capacity-16) } && (passes==1 || (adapter && passes==2))
+abort 'Disable other profiling' if ENV.keys.any? { |k| k.start_with?('CITRON_PROFILE') && k!='CITRON_PROFILE_SEQUENCE' }
+abort 'Expected Radeon 890M' unless Citron::Compute.probe_gpu(nil).include?('Radeon 890M')
+Citron::Compute.singleton_class.prepend(PrefillTrace::Queue)
+Citron::PromptCache.prepend(PrefillTrace::Cache)
+Citron::DraftGraph.prepend(PrefillTrace::Draft)
+Citron::Qwen4Embedding.prepend(PrefillTrace::Inputs)
+$stdout.sync = true
+path,draft,*files = ARGV
+model = Citron::GGUF.new(path)
+vocab = Citron::Vocab.open(path)
+sampling = Citron::Sampling.new(reasoning:'off',temperature:0,presence_penalty:0,draft:draft)
+looped = Citron::DualCoda.new(adapter) if adapter
+begin
+  inputs = files.map do |file|
+    ids = Citron::Vocab.tokens(vocab,File.binread(file))
+    abort "Need #{sizes.max+1} tokens, got #{ids.size}" unless ids.size>sizes.max
+    ids.first(sizes.max+1)
+  end
+  cache = Citron::PromptCache.new(model,vocab,capacity,draft:draft,looped:looped,sessions:1,ram_mib:8192,
+                                  adaptive_checkpoints:adaptive)
+  cache.warmup(sampling,42,passes)
+  target = cache.instance_variable_get(:@target)
+  handle = cache.instance_variable_get(:@drafter)
+  abort 'Expected resident 256-token batch with draft' unless handle && cache.instance_variable_get(:@prefill_batch)==256
+  common = {sampling:sampling,seed:42,loop_passes:passes}
+  cache.generate(inputs.first.first(1537),0,**common,reuse:false) { }
+  trial = 0
+  sizes.each do |n|
+    inputs.each_with_index do |input,index|
+      ids = input.first(n+1)
+      logits = lattice = nil
+      order = modes.rotate(index)
+      order += order.reverse if reverse
+      order.each do |mode|
+        timer = PrefillTrace::Timer.new(mode)
+        # Unique key enables adaptive planning without restoring a prior run.
+        trial += 1
+        cache.generate(ids,0,**common,reuse:adaptive,key:trial,timings:timer) { }
+        abort 'Unexpected reuse or incomplete prefill' unless cache.cached_tokens.zero? && target.position==n
+        # Audit outside the measured interval. Never use a skipped Draft state.
+        target.step(ids.last)
+        sha = Digest::SHA256.digest(target.audit_logits)
+        logits ||= sha
+        abort 'Target logits differ' unless logits==sha
+        unless mode==:target
+          handle.inject(n,1)
+          sha = Digest::SHA256.digest(handle.lattice(n+1,42))
+          lattice ||= sha
+          abort 'Draft lattice differs' unless lattice==sha
+        end
+        puts JSON.generate(input:index,tokens:n,passes:passes,adaptive:adaptive,mode:mode,tps:n*1000/timer.ms[:wall],
+                           points:timer.points,calls:timer.calls,ms:timer.ms,input_faults:timer.input_faults)
+      end
+    end
+  end
+ensure
+  PrefillTrace.current = nil
+  cache&.close
+  Citron::Vocab.close(vocab)
+end

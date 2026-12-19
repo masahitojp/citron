@@ -85,16 +85,20 @@ For models with Q6_K hyperconnection up weights (such as UD-IQ4_XS), `CITRON_PRE
 
 `CITRON_PREFILL_PLANES=1` groups 16 consecutive token tiles per weight tile in the half-planes projection. It keeps the original dispatch dimensions, 128-thread workgroup, 16×8 output tile and FP32 summation order. This opt-in path is limited to 890M server batches of 256 with 2048 input columns and 512, 2048 or 8192 output rows. Rebuild with `rake shaders` first. `diagnostics/bench-qwen4-half-planes` checks the projection outputs and guard regions on synthetic inputs. For an end-to-end comparison use `--planes` in the benchmark below; this fixes segmented experts at v2 and leaves the mixer and cutoff settings unchanged.
 
+To separate prefill costs on an idle 890M, run `diagnostics/profile-prefill --reverse --tokens 2048,2049 "$model" "$draft_gguf" japanese.txt code.txt tools.txt`. Each file needs one more token than the largest measured width. The diagnostic times the same resident graph and split points with target feature taps alone (`target`), then draft injection (`inject`), then checkpoint saving as well (`full`). It never reuses a prompt. Outside the timed interval it checks the last scalar step's full logits across modes and the draft lattice with a fixed probe anchor across draft-enabled modes. No text is generated. `--adaptive` uses fresh session keys to include adaptive checkpoints. `--loop2 FILE --passes 2` measures the two-pass model. `--full-only` skips the ablations.
+
+Add `--gpu` for Vulkan queue timestamps and, on Linux, process-wide page fault deltas during input preparation (`input_faults`). JSONL `ms.wall` includes input preparation, submissions, waits and optional timestamp reads. `injection` includes `inject`, and `checkpoint` includes `save` and `read_state`. GPU intervals and host waits overlap; do not sum them. Compare throughput without markers and use total tokens divided by total elapsed time. These measurements exclude loading, session selection, the last scalar step and generation, so are not HTTP TTFT.
+
 To compare the expert schedules on an idle 890M, supply local text files with at least `--tokens` tokens each. The benchmark rebuilds resident graphs in alternating order, disables prefix reuse, and checks first full-vocabulary logits, the first available draft lattice and up to 12 generated token IDs. It reports prefill through the penultimate input token, including checkpoints and draft injection, excluding the final step, audit and model load. Add `--loop2 "$adapter"` to check both loop modes. Use `--tuned` to compare `CITRON_PREFILL_SEGMENTS=1` vs `2` instead of `0` vs `1`.
 
 ```sh
 diagnostics/bench-prefill-segments --tokens 2050 --repeats 2 "$model" "$draft_gguf" japanese.txt code.txt tools.txt
+# Compare the default tiled path directly with mode 2 in a smaller resident context:
+diagnostics/bench-prefill-segments --tiled-v2 --context-size 16384 --tokens 2050 --repeats 2 "$model" "$draft_gguf" japanese.txt code.txt tools.txt
 ```
 
 When serving with batch 256, Citron can keep one extra checkpoint 128–383 tokens before the end of the prompt. This lets requests that change only the final question reuse most of a long code prefix. It uses the existing `--cache-ram` budget (about 73 MiB per extra checkpoint in the tested DFlash2 configuration). Send the same `prompt_cache_key` across related requests and keep the prefix unchanged. This does not accelerate the first request.
 
-# Compare the default tiled path directly with mode 2 in a smaller resident context:
-diagnostics/bench-prefill-segments --tiled-v2 --context-size 16384 --tokens 2050 --repeats 2 "$model" "$draft_gguf" japanese.txt code.txt tools.txt
 For repeated small edits to 512–4,096 token prompts, `CITRON_EDIT_CACHE=1` optionally saves one more state 32–63 tokens before the last input token when that point already lies on a prefill block boundary. It is skipped if the RAM budget is tight. A longer replacement that would cross a larger block falls back to the earlier compatible prefix. The extra snapshot costs memory and some first-request latency, so leave it off for one-shot requests.
 
 #### Reproducible prefill and time to first token (890M server)
@@ -155,12 +159,12 @@ CITRON_DFLASH2_COST=890m-v2 CITRON_DFLASH2_LOOKUP=1 diagnostics/bench-dflash2-de
 
 With `--loop2` and Radeon 890M short-width reuse, verification now shares the adapter's BF16 mixer and LoRA weights across up to four rows. In the last tile, unused lanes read the last valid input but do not write a result. This leaves the scalar and prefill shaders unchanged. Use `CITRON_DUAL_VERIFY=0` for the original per-row adapter projections.
 
+For UD-IQ4_XS, `CITRON_VERIFY_IQ4=1` expands pairs of IQ4_XS codes in shared memory for the MoE gate/up projections (Q8_0 shared expert). `CITRON_VERIFY_Q6_MIXER=1` fuses the Q6_K hyperconnection mixer and reuses each weight block across verifier rows. These are independent of the prefill options. Both require the 890M resident 256-row server path, short reuse and fused FFN. They work with linear verification (widths 2–8) and GPU tree verification (widths 3–8). Only the temporal kernels need to distinguish a sibling from a continuation; the mixer and expert projections operate on physical rows. Scalar decode, prompt batches and unsupported tensor formats keep their original kernels. Rebuild with `rake shaders` and use `CITRON_DECODE_TUNING=off` rather than a table from another model. Compare the two options separately with `diagnostics/bench-dflash2-decode --iq4-gate --context-size 16384 "$model" "$draft" prompt.txt` or replace `--iq4-gate` with `--q6-mixer`.
+
 `CITRON_VERIFY_FIXED=1` optionally specializes dense verifier projections at widths 3, 5, 6 and 7 instead of masking an eight-row shader. It does not fix the adaptive window length. This option requires 890M short-width reuse and changes the decode tuning signature. Use `CITRON_DECODE_TUNING=off` or create a separate table with `CITRON_VERIFY_FIXED=1 diagnostics/tune-decode --output build/fixed-decode.json "$model" code.txt` and use `CITRON_DECODE_TUNING=build/fixed-decode.json`. The `--fixed-verify` comparison disables decode tuning for both sides.
 
 ```sh
 diagnostics/bench-dflash2-decode --dual-verify --loop2 "$adapter" --presence-penalty 0 "$model" "$draft_gguf" prose.txt code.txt
-For UD-IQ4_XS, `CITRON_VERIFY_IQ4=1` expands pairs of IQ4_XS codes in shared memory for the MoE gate/up projections (Q8_0 shared expert). `CITRON_VERIFY_Q6_MIXER=1` fuses the Q6_K hyperconnection mixer and reuses each weight block across verifier rows. These are independent of the prefill options. Both require the 890M resident 256-row server path, short reuse and fused FFN. They work with linear verification (widths 2–8) and GPU tree verification (widths 3–8). Only the temporal kernels need to distinguish a sibling from a continuation; the mixer and expert projections operate on physical rows. Scalar decode, prompt batches and unsupported tensor formats keep their original kernels. Rebuild with `rake shaders` and use `CITRON_DECODE_TUNING=off` rather than a table from another model. Compare the two options separately with `diagnostics/bench-dflash2-decode --iq4-gate --context-size 16384 "$model" "$draft" prompt.txt` or replace `--iq4-gate` with `--q6-mixer`.
-
 diagnostics/bench-dflash2-decode --fixed-verify --presence-penalty 0 "$model" "$draft_gguf" prose.txt code.txt
 ```
 
@@ -408,10 +412,6 @@ curl -fsS http://127.0.0.1:8090/metrics
 - `--metrics` enables unauthenticated `GET /metrics` JSON. Keep the endpoint local. Counters cover completed inference calls including pre-encoding. Cache usage is estimated host payload at the last completion, not RSS or GPU memory. Rates are token totals divided by summed stage times, excluding the first generated token from decode. Draft counts cover completed speculative decode loops, not interrupted loops. Unavailable ratios are `null`.
 - With either diagnostic flag, final response `timings` also includes `queue_ms` (waiting for the inference slot), `ttft_ms` (first generated token, possibly reasoning), `first_content_ms` (first nonempty answer text) and `elapsed_ms`. Latencies start at server completion handling, not client submission. No-content turns have no content sample; metrics report p50/p95 over the last 256 observed samples per latency. This is not client rendering time. Metric reads do not acquire the inference slot.
 
-### Fixing Language Mixtures
-
-Use `--langfix` to reduce unintended language switching in the answer. Citron skips the correction inside `<think>…</think>`. [Qwen4 LangFix](https://github.com/yi-sudo/qwen4-langfix)
-
 ### Optional restart cache for a shared chat header
 
 For a **trusted single-user** Radeon 890M server, add `--prefix-cache --prefix-store /absolute/path/to/private-directory`. For example, create the directory with `install -d -m 700 "$HOME/.cache/citron-prefix"` and pass `--prefix-store %h/.cache/citron-prefix` in a systemd user unit. This is off by default. Use a dedicated local directory, not a shared volume. Requires an ordinary or switchable Loop 2 server, context size 4096–65536, full 256-row batches and no LangFix.
@@ -421,6 +421,10 @@ For a **trusted single-user** Radeon 890M server, add `--prefix-cache --prefix-s
 - A hit requires the same token prefix, cache key, pass count, graph configuration, local model shards, optional draft and adapter, and compatible runtime fingerprint. The fingerprint uses local file identity (including inode and change time, not a full weight hash), model header, Vulkan device/driver, tuning, build, source and `CITRON_*` settings. Changes can trigger a cold start. Incompatible, corrupt or unreadable snapshots are ignored. Only the matching prefix is reused, not the entire previous chat.
 - Files are authenticated and encrypted (AES-256-GCM). **The key is stored beside the snapshots**, so protect the whole directory like the original prompt. This is not protection against access to the directory or backups. The directory must be owner-only, not a symlink. Stop the server and remove the dedicated directory to clear both key and entries.
 - With `--cache-log`, look for `disk_saved`, `disk_save_ms`, or `source:"disk"`, `reason:"disk_prefix"`, `disk_hit:true` and `restore_ms`. With `--metrics`, see `cache.disk_hits`, `cache.disk_saves` and `cache.disk_save_errors`. Disk hits are also prefix hits.
+
+### Fixing Language Mixtures
+
+Use `--langfix` to reduce unintended language switching in the answer. Citron skips the correction inside `<think>…</think>`. [Qwen4 LangFix](https://github.com/yi-sudo/qwen4-langfix)
 
 ### Raising the Reasoning Temperature
 [@raspy135 reported](https://x.com/raspy135/status/2129447779777015836) that a higher temperature during reasoning improved Qwen4’s scores on GPQA Diamond and AIME 2024. Try `--reasoning-temperature 0.9 --temperature 0.6`.
